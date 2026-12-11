@@ -544,7 +544,7 @@ class SupervisorTest(unittest.TestCase):
                     t.start()
                     self.assertTrue(entered.wait(2))
                     start = time.monotonic()
-                    self.assertEqual(sup.dispatch("ping", {}), {"pong": True})
+                    self.assertTrue(sup.dispatch("ping", {})["pong"])
                     self.assertEqual(
                         [r["id"] for r in sup.dispatch("accounts", {})["accounts"]],
                         ["default", "work"])

@@ -247,8 +247,10 @@ class FramingTest(unittest.TestCase):
         b, *_ = make()
         out = self.run_lines(b, ['{"id": 7, "method": "ping", "params": {}}',
                                  '{"id": "x", "method": "ping"}'])
-        self.assertEqual(out, [{"id": 7, "result": {"pong": True}},
-                               {"id": "x", "result": {"pong": True}}])
+        self.assertEqual([o["id"] for o in out], [7, "x"])
+        self.assertTrue(all(o["result"]["pong"] for o in out))
+        self.assertTrue(all(o["result"]["bridge_path"].endswith("bridge.py")
+                            for o in out))
 
     def test_bad_requests(self):
         b, *_ = make()
@@ -648,6 +650,27 @@ class LoginTest(unittest.TestCase):
                          [("firefox", "trading.default", "trading"),
                           (None, None, "trading")])
 
+    def test_login_default_browser_reaches_auth_export(self):
+        b, *_ = make()
+        seen = []
+        with patch.object(bridge.cli, "cmd_auth_export",
+                          side_effect=lambda args: seen.append(args)):
+            b.connect_fn = lambda cfg: FakeGW()
+            res = b.dispatch("login", {"browser": "default"})
+        self.assertTrue(res["ok"])
+        self.assertEqual([(a.browser, a.account_target) for a in seen],
+                         [("default", "default")])
+
+    def test_ping_and_connect_carry_build_stamp(self):
+        from muse_cli import __version__, build_stamp
+        b, *_ = make()
+        for res in (b.dispatch("ping", {}), b.dispatch("connect", {})):
+            self.assertEqual(res["version"], __version__)
+            self.assertEqual(res["package_path"],
+                             build_stamp()["package_path"])
+            self.assertTrue(res["bridge_path"].endswith("bridge.py"))
+            self.assertEqual(res["build"]["version"], __version__)
+
     def test_login_rejects_non_string_browser_or_profile(self):
         b, *_ = make()
         for params in ({"browser": 3}, {"profile": ["x"]}, {"profile": ""}):
@@ -715,8 +738,11 @@ class DemoBridgeTest(unittest.TestCase):
 
     def test_full_session(self):
         start = time.time()
-        self.assertEqual(self.read(), {"event": "ready",
-                                       "data": {"version": bridge.__version__, "demo": True}})
+        ready = self.read()
+        self.assertEqual(ready["event"], "ready")
+        self.assertEqual(ready["data"]["version"], bridge.__version__)
+        self.assertTrue(ready["data"]["demo"])
+        self.assertTrue(ready["data"]["bridge_path"].endswith("bridge.py"))
         self.assertEqual(self.call("connect")["vm_id"], "demo-vm")
         sessions = self.call("sessions")["sessions"]
         self.assertEqual(len(sessions), 6)

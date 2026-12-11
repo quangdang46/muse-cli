@@ -175,7 +175,7 @@ export type Approval = {
 }
 
 export type Events = {
-  ready: { version: string; demo: boolean }
+  ready: { version: string; demo: boolean; bridge_path?: string }
   connection: { account_id?: string; state: ConnectionState; detail?: string }
   message: { account_id?: string; session_id: string | null; message: Message }
   draft: { account_id?: string; session_id: string | null; message: Message }
@@ -201,7 +201,7 @@ export type Events = {
 type A = { account_id?: string }
 
 export type Methods = {
-  connect: [A, { account_id?: string; account_label?: string; vm_id?: string; chat: Chat; identity?: any; accounts?: Account[]; active_account_id?: string; auth_error?: string; connection_error?: string }]
+  connect: [A, { account_id?: string; account_label?: string; vm_id?: string; chat: Chat; identity?: any; accounts?: Account[]; active_account_id?: string; auth_error?: string; connection_error?: string; version?: string; bridge_path?: string }]
   accounts: [{}, { accounts: Account[]; active_account_id: string }]
   account_check: [A, { id: string; label: string; status: string; vm_id?: string | null; identity?: any; error?: string | null; accounts?: Account[]; active_account_id?: string }]
   account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
@@ -237,6 +237,6 @@ export type Methods = {
   dictation_stop: [A & { recording_id: string; cancel?: boolean }, { stopping: boolean }]
   voice_call_start: [A & { attempt_id: string }, null]
   voice_call_stop: [A & { attempt_id: string }, { stopping: boolean }]
-  ping: [A, { pong: boolean }]
+  ping: [A, { pong: boolean; version?: string; bridge_path?: string }]
   shutdown: [A, {}]
 }

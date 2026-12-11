@@ -530,17 +530,17 @@ class DedicatedLoginTest(unittest.TestCase):
         self.assertIn("exited with code 0", str(cm.exception))
         self.assertIn("ProcessSingleton", str(cm.exception))
 
-    def test_macos_early_exit_retries_via_open(self):
+    def test_macos_tries_open_na_first(self):
+        # Direct exec is forwarded into the already-running Chrome and
+        # exits without a window, so LaunchServices goes first.
         calls = []
         def launch(argv, **kw):
             calls.append(argv)
-            if argv[0] == "open":
-                os.makedirs(self.profile_dir, exist_ok=True)
-                with open(os.path.join(self.profile_dir,
-                                       "DevToolsActivePort"), "w") as fh:
-                    fh.write("9222\n/devtools/browser/abc\n")
-                return FakeProc(exited=True)   # `open` returns at once
-            return FakeProc(exited=True)       # forwarded, no window
+            os.makedirs(self.profile_dir, exist_ok=True)
+            with open(os.path.join(self.profile_dir,
+                                   "DevToolsActivePort"), "w") as fh:
+                fh.write("9222\n/devtools/browser/abc\n")
+            return FakeProc(exited=True)   # `open` returns at once
         with patch.object(browsers.sys, "platform", "darwin"), \
                 patch.object(browsers, "_dedicated_browser", return_value=(
                     "chrome",
@@ -550,11 +550,38 @@ class DedicatedLoginTest(unittest.TestCase):
                 self.profile_dir, timeout=5, poll=0.01, launch=launch,
                 ws_connect=self.ws_connect)
         self.assertEqual(jar[0]["value"], "sess-1")
-        self.assertEqual(calls[1][:3],
+        self.assertEqual(len(calls), 1)   # no direct exec at all
+        self.assertEqual(calls[0][:3],
                          ["open", "-na", "/Applications/Google Chrome.app"])
-        self.assertIn("--args", calls[1])
+        self.assertIn("--args", calls[0])
+        self.assertIn(f"--user-data-dir={self.profile_dir}", calls[0])
         self.assertIn("Browser.close",
                       [r["method"] for r in self.ws.requests])
+
+    def test_macos_open_without_devtools_falls_back_to_direct_exec(self):
+        calls = []
+        def launch(argv, **kw):
+            calls.append(argv)
+            if argv[0] != "open":
+                os.makedirs(self.profile_dir, exist_ok=True)
+                with open(os.path.join(self.profile_dir,
+                                       "DevToolsActivePort"), "w") as fh:
+                    fh.write("9222\n/devtools/browser/abc\n")
+                return self.proc
+            return FakeProc(exited=True)   # open ran, DevTools never came
+        with patch.object(browsers.sys, "platform", "darwin"), \
+                patch.object(browsers, "_dedicated_browser", return_value=(
+                    "chrome",
+                    "/Applications/Google Chrome.app/Contents/MacOS/"
+                    "Google Chrome")):
+            jar, source = browsers.dedicated_login(
+                self.profile_dir, timeout=5, poll=0.01, startup_timeout=0.05,
+                launch=launch, ws_connect=self.ws_connect)
+        self.assertEqual(jar[0]["value"], "sess-1")
+        self.assertEqual(calls[0][0], "open")
+        self.assertEqual(calls[1][0],
+                         "/Applications/Google Chrome.app/Contents/MacOS/"
+                         "Google Chrome")
 
     def test_stale_singleton_lock_cleared_live_lock_refused(self):
         if sys.platform == "win32":
@@ -629,6 +656,76 @@ class DedicatedLoginTest(unittest.TestCase):
             info = browsers.dedicated_browser_info()
             self.assertFalse(info["available"])
             self.assertIn("Chrome", info["error"])
+
+class DefaultBrowserLoginTest(unittest.TestCase):
+    def jar(self, value, expires=4102444800):
+        return [{"name": "hatch_sess", "value": value, "domain": ".muse.ai",
+                 "path": "/", "secure": True, "expires": expires}]
+
+    def run_login(self, reads, platform="darwin", timeout=5):
+        opened = []
+        def run(argv, **kw):
+            opened.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        reads = list(reads)
+        def read(browser):
+            self.assertEqual(browser, "auto")
+            item = reads.pop(0) if len(reads) > 1 else reads[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with patch.object(browsers.sys, "platform", platform):
+            result = browsers.default_browser_login(
+                timeout=timeout, poll=0.01, run=run, read=read)
+        return result, opened
+
+    def test_opener_argv_per_os(self):
+        self.assertEqual(browsers._default_browser_argv("darwin"),
+                         ["open", "https://muse.ai/"])
+        self.assertEqual(browsers._default_browser_argv("linux"),
+                         ["xdg-open", "https://muse.ai/"])
+        self.assertEqual(browsers._default_browser_argv("win32"),
+                         ["cmd", "/c", "start", "", "https://muse.ai/"])
+
+    def test_waits_for_login_to_appear(self):
+        (jar, source), opened = self.run_login([
+            browsers.BrowserCookieError("no login"),       # baseline
+            browsers.BrowserCookieError("no login"),       # still signing in
+            (self.jar("new-sess"), "chrome (Default)"),
+        ])
+        self.assertEqual(opened, [["open", "https://muse.ai/"]])
+        self.assertEqual(jar[0]["value"], "new-sess")
+        self.assertEqual(source, "default browser (chrome (Default))")
+
+    def test_existing_login_must_change_before_export(self):
+        # Another account already signed in must not be exported before
+        # the user switches in the window that opened.
+        (jar, source), opened = self.run_login([
+            (self.jar("other-account"), "chrome (Default)"),   # baseline
+            (self.jar("other-account"), "chrome (Default)"),   # unchanged
+            (self.jar("this-account"), "chrome (Default)"),    # switched
+        ], platform="linux")
+        self.assertEqual(opened, [["xdg-open", "https://muse.ai/"]])
+        self.assertEqual(jar[0]["value"], "this-account")
+
+    def test_timeout_saves_nothing_and_names_the_url(self):
+        with self.assertRaises(browsers.BrowserCookieError) as cm:
+            self.run_login([browsers.BrowserCookieError("no login")],
+                           platform="win32", timeout=0.05)
+        self.assertIn("timed out", str(cm.exception))
+        self.assertIn("https://muse.ai/", str(cm.exception))
+
+    def test_opener_failure_is_a_clear_error(self):
+        def run(argv, **kw):
+            return subprocess.CompletedProcess(argv, 1, "", "no browser")
+        with patch.object(browsers.sys, "platform", "linux"):
+            with self.assertRaises(browsers.BrowserCookieError) as cm:
+                browsers.default_browser_login(
+                    timeout=5, poll=0.01, run=run,
+                    read=lambda b: (_ for _ in ()).throw(
+                        browsers.BrowserCookieError("no login")))
+        self.assertIn("copy https://muse.ai/", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

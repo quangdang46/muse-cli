@@ -1,5 +1,5 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useApp, useNow, useS, useTick } from "../context"
 import { ago, truncate, truncateTitle, usageBadge, usageLevel, usageSummary, width } from "../format"
 import { theme } from "../theme"
@@ -17,6 +17,9 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const focus = useS((s) => s.focus)
   const index = useS((s) => s.sidebarIndex)
   const accountIndex = useS((s) => s.sidebarAccountIndex)
+  const version = useS((s) => s.version)
+  const bridgePath = useS((s) => s.bridgePath)
+  const [hoverRemove, setHoverRemove] = useState<string | null>(null)
   const now = useNow()
   const loading = sessions.status === "loading" && !sessions.data
   const tick = useTick(80, loading)
@@ -81,7 +84,8 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             const level = usageLevel(a.usage)
             const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
             const summary = on ? usageSummary(a.usage) : ""
-            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 6)
+            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 9)
+            const hovered = hoverRemove === a.id
             return (
               <box key={a.id} flexDirection="column" flexShrink={0} backgroundColor={selected ? theme.selection : on ? theme.card : undefined}>
                 <box flexDirection="row" height={1} flexShrink={0}
@@ -98,6 +102,18 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                   {usage ? <text fg={usageColor} attributes={level === "warn" || level === "crit" ? TextAttributes.BOLD : 0} selectable={false} marginRight={1}>{usage}</text> : null}
                   {badges ? <text fg={a.approvals ? theme.yellow : theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
                   <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
+                  <box flexShrink={0} backgroundColor={hovered || selected ? theme.selection : undefined}
+                    onMouseOver={() => setHoverRemove(a.id)}
+                    onMouseOut={() => setHoverRemove((h) => (h === a.id ? null : h))}
+                    onMouseDown={(e) => {
+                      // Remove this account without switching to it first.
+                      e.stopPropagation()
+                      ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
+                      ctl.confirmRemoveAccount(a.id)
+                    }}>
+                    <text fg={hovered || selected ? theme.red : theme.textMuted}
+                      attributes={TextAttributes.BOLD} selectable={false}>{` ✕ `}</text>
+                  </box>
                 </box>
                 {summary ? (
                   <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)}
@@ -113,7 +129,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
           })}
           <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)} onMouseDown={() => ctl.openAccountsOverview()}>
             <text fg={theme.textFaint} selectable={false} wrapMode="none">
-              {truncate("/accounts · x remove · r rename", Math.max(6, contentWidth - titleInset - 1))}
+              {truncate("/accounts · ✕ remove · r rename", Math.max(6, contentWidth - titleInset - 1))}
             </text>
           </box>
         </box>
@@ -200,6 +216,14 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
           ]
         })}
       </scrollbox>
+      {version ? (
+        <box flexShrink={0} paddingLeft={titleInset} paddingRight={1} paddingTop={1} paddingBottom={focused ? 0 : 1} height={focused ? 2 : 3}>
+          <text fg={theme.textFaint} selectable={false} wrapMode="none">
+            {truncate(`muse-cli ${version}${bridgePath ? ` · ${bridgePath}` : ""}`,
+              Math.max(6, contentWidth - titleInset - 1))}
+          </text>
+        </box>
+      ) : null}
       {focused ? (
         <box flexShrink={0} paddingX={2} paddingTop={1} paddingBottom={picker ? 0 : 1} flexDirection="row" gap={2}>
           <Kbd k="↑↓" label="Move" dim />

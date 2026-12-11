@@ -81,7 +81,7 @@ describe("App", () => {
   test("sidebar hints account actions; ↑ selects an account, x removes it", async () => {
     const { setup: s, frame, store } = await mount(144, 44)
     const f = await frame((x) => x.includes("Accounts") && x.includes("Work"))
-    expect(f).toContain("/accounts · x remove · r rename")
+    expect(f).toContain("/accounts · ✕ remove · r rename")
 
     // Tab into the sidebar, ↑ past the first chat lands on the last account.
     s.mockInput.pressTab()
@@ -99,6 +99,50 @@ describe("App", () => {
     await frame((x) => x.includes("Rename Work"))
     const overlay = store.get().overlay
     if (overlay?.kind === "prompt") expect(overlay.target).toBe("work")
+  })
+
+  test("sidebar ✕ removes that account without switching; version footer shows", async () => {
+    const { setup: s, frame, store } = await mount(144, 44)
+    const f = await frame((x) => x.includes("Work") && x.includes("✕") && x.includes("muse-cli 0.0.0-test"))
+    expect(store.get().activeAccountId).toBe("personal")
+    const lines = f.split("\n")
+    const y = lines.findIndex((l) => l.includes("Work") && l.includes("✕"))
+    await s.mockMouse.click(lines[y]!.indexOf("✕"), y)
+    const confirm = await frame((x) => x.includes("Remove Work?") && x.includes("Remove + purge"))
+    expect(confirm).toContain("Remove keeps its saved")
+    expect(store.get().overlay?.kind).toBe("confirm")
+    // Clicking ✕ must not focus Work first.
+    expect(store.get().activeAccountId).toBe("personal")
+  })
+
+  test("connect dialog: copy URL stays open, default browser is a fallback", async () => {
+    const { setup: s, frame, store, ctl, fake } = await mount(144, 44)
+    await frame((x) => x.includes("Accounts") && x.includes("Work"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    ctl.askLogin("work")
+    const f = await frame((x) => x.includes("Open Chrome to sign in") &&
+      x.includes("Open muse.ai in default browser") && x.includes("Copy sign-in URL"))
+    expect(f).toContain("https://muse.ai/")
+    // ↓↓ to Copy sign-in URL, Enter copies and the dialog stays open.
+    s.mockInput.pressArrow("down")
+    await Bun.sleep(60)
+    s.mockInput.pressArrow("down")
+    await Bun.sleep(60)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Copied https://muse.ai/"))
+    expect(copied).toBe("https://muse.ai/")
+    expect(store.get().overlay?.kind).toBe("login")
+    // ↑ to the default-browser fallback, Enter sends browser:"default".
+    s.mockInput.pressArrow("up")
+    await Bun.sleep(60)
+    s.mockInput.pressEnter()
+    await frame(() => fake.sent.some((r: any) => r.method === "login"))
+    expect(fake.sent.find((r: any) => r.method === "login")?.params)
+      .toEqual({ account_id: "work", browser: "default" })
   })
 
   test("accounts overview shows cards with meter, expiry warning and actions", async () => {
@@ -133,7 +177,7 @@ describe("App", () => {
     // Sign in again (l) opens the Chrome sign-in prompt for the selected card.
     s.mockInput.pressKey("l")
     await frame((x) => x.includes("Open Chrome to sign in"))
-    expect(store.get().overlay?.kind).toBe("confirm")
+    expect(store.get().overlay?.kind).toBe("login")
   })
 
   test("typing and Enter sends, and the reply renders", async () => {
@@ -925,7 +969,7 @@ describe("App", () => {
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
     fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
     await frame((x) => x.includes("muse.ai login expired") && x.includes("Open Chrome to sign in"))
-    expect(store.get().overlay?.kind).toBe("confirm")
+    expect(store.get().overlay?.kind).toBe("login")
     expect(store.get().voiceCall).toBe("idle")
   })
 

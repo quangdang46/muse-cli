@@ -43,7 +43,9 @@ export type Overlay =
   | { kind: "help" }
   | { kind: "copy" }
   | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account"; target?: string }
-  | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
+  | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void;
+      alt?: { label: string; run: () => void } }
+  | { kind: "login"; accountId: string; title: string; body: string }
   | { kind: "accounts"; index?: number; notice?: AccountNotice | null }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }
@@ -63,6 +65,8 @@ export type State = {
   phase: BootPhase
   phaseDetail: string
   version: string
+  /** Path of the running bridge, when it reports one; shown in the sidebar footer. */
+  bridgePath: string
   demo: boolean
   accounts: Account[]
   activeAccountId: string
@@ -127,6 +131,7 @@ export function initialState(): State {
     phase: "starting",
     phaseDetail: "Starting up",
     version: "",
+    bridgePath: "",
     demo: false,
     accounts: [],
     activeAccountId: "",

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
-import { Controller, countUnread } from "../src/controller"
+import { Controller, countUnread, loginFailureDetail } from "../src/controller"
 import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
@@ -234,6 +234,9 @@ describe("Controller", () => {
     expect(overlay?.kind).toBe("confirm")
     if (overlay?.kind === "confirm") {
       expect(overlay.title).toBe("Remove Work?")
+      expect(overlay.body).toContain('"Work"')
+      expect(overlay.body).toContain("purge")
+      expect(overlay.alt?.label).toBe("Remove + purge")
       expect(overlay.danger).toBe(true)
     }
     cmds.find((c) => c.id === "rename-account-work")!.run()
@@ -283,8 +286,12 @@ describe("Controller", () => {
     // Sign in again from the overview opens the Chrome sign-in prompt.
     ctl.askLogin("work")
     const prompt = store.get().overlay
-    expect(prompt?.kind).toBe("confirm")
-    if (prompt?.kind === "confirm") expect(prompt.confirm).toBe("Open Chrome to sign in")
+    expect(prompt?.kind).toBe("login")
+    if (prompt?.kind === "login") {
+      expect(prompt.accountId).toBe("work")
+      expect(prompt.body).toContain("default browser")
+      expect(prompt.body).toContain("copy the sign-in URL")
+    }
     ctl.openAccountsOverview()
 
     // Rename goes through the bridge and reopens the overview with a notice.
@@ -380,14 +387,14 @@ describe("Controller", () => {
     // Adding an account with no cookies yet: "Connect", not "expired",
     // one action only, and no browser-profile scan is ever requested.
     await ctl.addAccount("Trading")
-    await until(() => store.get().overlay?.kind === "confirm")
+    await until(() => store.get().overlay?.kind === "login")
     const overlay = store.get().overlay as any
     expect(overlay.title).toBe("Connect Trading")
-    expect(overlay.confirm).toBe("Open Chrome to sign in")
+    expect(overlay.accountId).toBe("trading")
     expect(fake.sent.some((r: any) => r.method === "login_profiles")).toBe(false)
 
-    // Confirming opens the dedicated Chrome login for this account.
-    overlay.run()
+    // Choosing Chrome opens the dedicated login for this account.
+    void ctl.login(overlay.accountId, { browser: "dedicated" })
     await until(() => fake.sent.some((r: any) => r.method === "login"))
     const login = fake.sent.find((r: any) => r.method === "login")
     expect(login.params).toEqual({ account_id: "trading", browser: "dedicated" })
@@ -396,11 +403,10 @@ describe("Controller", () => {
     // An account that had cookies and lost its login still says "expired".
     ctl.askLogin("work")
     const expired = store.get().overlay as any
-    expect(expired.kind).toBe("confirm")
+    expect(expired.kind).toBe("login")
     expect(expired.title).toBe("Work: muse.ai login expired")
-    expect(expired.confirm).toBe("Open Chrome to sign in")
     const mark = fake.sent.length
-    expired.run()
+    void ctl.login(expired.accountId, { browser: "dedicated" })
     await until(() => fake.sent.slice(mark).some((r: any) => r.method === "login"))
     expect(fake.sent.slice(mark).find((r: any) => r.method === "login").params)
       .toEqual({ account_id: "work", browser: "dedicated" })
@@ -412,7 +418,7 @@ describe("Controller", () => {
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
     await ctl.addAccount("Trading")
-    await until(() => store.get().overlay?.kind === "confirm")
+    await until(() => store.get().overlay?.kind === "login")
     await ctl.switchAccount("personal")
     const toastsBefore = store.get().toasts.length
     fake.emitEvent("connection", { account_id: "trading", state: "auth_needed" })
@@ -442,7 +448,7 @@ describe("Controller", () => {
     expect(store.get().accounts.map((a) => a.id)).toContain("trading")
     expect(store.get().accounts.some((a) => a.id.startsWith("adding:"))).toBe(false)
     expect(store.get().activeAccountId).toBe("trading")
-    await until(() => store.get().overlay?.kind === "confirm")
+    await until(() => store.get().overlay?.kind === "login")
     expect((store.get().overlay as any).title).toBe("Connect Trading")
   })
 
@@ -484,7 +490,29 @@ describe("Controller", () => {
     expect(store.get().toasts.some((t) =>
       t.level === "error" && t.text.includes("no Chrome or Firefox found"))).toBe(true)
     // Back at the connect prompt, not a dead end.
-    await until(() => store.get().overlay?.kind === "confirm")
+    await until(() => store.get().overlay?.kind === "login")
+  })
+
+  test("login failure detail keeps the reason; default-browser fallback is sent", async () => {
+    // A generic tail must not bury the actual Chrome error above it.
+    const detail = loginFailureDetail(
+      "opening Chrome for account www\n" +
+      "Chrome exited early (code 21): profile is locked by pid 123\n" +
+      "Sign-in failed. Log in at muse.ai in your browser, then try again.")
+    expect(detail).toContain("Chrome exited early (code 21)")
+    expect(detail).not.toContain("Sign-in failed. Log in")
+
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    // Build identity from ready/connect lands in the store for the footer.
+    expect(store.get().version).toBe("0.0.0-test")
+    expect(store.get().bridgePath).toBe("/fake/bridge.py")
+    await ctl.login("work", { browser: "default" })
+    expect(fake.sent.find((r: any) => r.method === "login")?.params)
+      .toEqual({ account_id: "work", browser: "default" })
+    expect(store.get().toasts.some((t) => t.text.includes("default browser"))).toBe(true)
   })
 
   test("openUrl hands only web links to the system opener", () => {

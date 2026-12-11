@@ -156,6 +156,32 @@ class AuthExportTest(unittest.TestCase):
             cli._browser_cookies.assert_not_called()
             self.assertFalse(os.path.exists(cookies))
 
+    def test_default_browser_login_exports_and_parses(self):
+        jar = [{"name": "hatch_sess", "value": "default-sess",
+                "domain": ".muse.ai"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies, args = self.export(tmp, "default", [])
+            with patch.object(cli.browsers, "default_browser_login",
+                              return_value=(jar, "default browser (chrome)")):
+                cli.cmd_auth_export(args)
+            self.assertIn("hatch_sess\tdefault-sess", read(cookies))
+            cli.browsers.read_cookies.assert_not_called()
+        parser = cli.build_parser()
+        parsed = parser.parse_args(
+            ["accounts", "login", "work", "--browser", "default"])
+        self.assertEqual(parsed.browser, "default")
+        parsed = parser.parse_args(["auth", "export", "--browser", "default"])
+        self.assertEqual(parsed.browser, "default")
+
+    def test_version_names_install_path(self):
+        with patch("sys.stdout", new_callable=io.StringIO) as out, \
+                self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["--version"])
+        self.assertIn(cli.__version__, out.getvalue())
+        # argparse may wrap a long path; compare unwrapped.
+        self.assertIn(cli.build_stamp()["package_path"],
+                      out.getvalue().replace("-\n", "").replace("\n", ""))
+
     def test_missing_cookie_error_does_not_require_remote_debugging(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(cli.AuthError) as cm:
