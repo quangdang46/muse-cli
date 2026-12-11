@@ -1,7 +1,7 @@
 import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selection } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
-import { copyText } from "./clipboard"
+import { copyOnSelectEnabled, copyText, isCopyKey } from "./clipboard"
 import { useApp, useS } from "./context"
 import { plural, truncate } from "./format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
@@ -138,6 +138,25 @@ export function App() {
     if (!showSidebar && focus === "sidebar") store.set({ focus: view === "chat" ? "composer" : "list" })
     if (sidebarPeek && focus !== "sidebar") store.set({ sidebarPeek: false })
   }, [showSidebar, focus, view, sidebarPeek])
+
+  // Dragging selects text inside the app (mouse reporting means the outer
+  // terminal never sees the drag). Copy as soon as the drag ends, like a
+  // terminal would; MUSE_CLI_COPY_ON_SELECT=0 turns this off.
+  useEffect(() => {
+    if (!copyOnSelectEnabled()) return
+    const onSelection = (sel: Selection | null) => {
+      const text = sel?.getSelectedText() ?? ""
+      if (!text.trim()) return
+      void copyText(renderer, text).then((ok) => {
+        const n = [...text].length
+        ctl.toast(ok ? `Copied ${n} char${n === 1 ? "" : "s"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+      })
+    }
+    renderer.on("selection", onSelection)
+    return () => {
+      renderer.off("selection", onSelection)
+    }
+  }, [renderer, ctl])
 
   useEffect(() => {
     if (!dictationDraft || view !== "chat") return
@@ -324,6 +343,16 @@ export function App() {
       if (key.ctrl && name === "c") return done(), ctl.onQuit()
       return
     }
+    if (isCopyKey(key)) {
+      done()
+      const selected = renderer.getSelection()?.getSelectedText() ?? ""
+      if (!selected.trim()) return ctl.toast("Drag over text first, then copy")
+      void copyText(renderer, selected).then((ok) => {
+        const n = [...selected].length
+        ctl.toast(ok ? `Copied ${n} char${n === 1 ? "" : "s"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+      })
+      return
+    }
     if (key.ctrl && name === "c") {
       done()
       if (s.overlay) return ctl.setOverlay(null)
@@ -375,8 +404,10 @@ export function App() {
         return ctl.setOverlay({ kind: "copy" })
       }
       renderer.clearSelection()
-      const ok = copyText(renderer, selected)
-      ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error")
+      void copyText(renderer, selected).then((ok) => {
+        const n = [...selected].length
+        ctl.toast(ok ? `Copied ${n} char${n === 1 ? "" : "s"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+      })
       return
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })

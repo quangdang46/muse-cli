@@ -84,8 +84,39 @@ export function isImageFile(f: { kind?: string; mime?: string; path: string }): 
   return IMAGE_EXT.test(f.path)
 }
 
-/** Preview box in terminal cells; <image fit="fit"> letterboxes inside it. */
-export const IMAGE_PREVIEW_CELLS = { width: 56, height: 16 } as const
+/** Fallback preview box when the image size is unknown. */
+export const IMAGE_PREVIEW_CELLS = { width: 72, height: 20 } as const
+
+/**
+ * Preview box in terminal cells for an image of imgW×imgH pixels inside a
+ * pane `available` cells wide. A cell is about half as wide as it is tall,
+ * so rows = cols / (2 * aspect) keeps the picture undistorted; the box is
+ * as large as the pane allows (blocks are only 2×2 subpixels per cell, so
+ * a small box turns a detailed or dark image into sparse confetti), capped
+ * so one image cannot swallow the transcript.
+ */
+export function previewCells(
+  available: number,
+  imgW?: number,
+  imgH?: number,
+): { width: number; height: number } {
+  const maxW = Math.max(24, Math.min(96, Math.floor(available) || IMAGE_PREVIEW_CELLS.width))
+  const maxH = 30
+  if (!imgW || !imgH || imgW <= 0 || imgH <= 0) {
+    return { width: Math.min(maxW, IMAGE_PREVIEW_CELLS.width), height: IMAGE_PREVIEW_CELLS.height }
+  }
+  const aspect = imgW / imgH
+  let width = maxW
+  let height = Math.round(width / (2 * aspect))
+  if (height > maxH) {
+    height = maxH
+    width = Math.round(height * 2 * aspect)
+  }
+  return {
+    width: Math.max(16, Math.min(maxW, width)),
+    height: Math.max(6, Math.min(maxH, height)),
+  }
+}
 
 export function base64ToBytes(b64: string): Uint8Array {
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))

@@ -1,10 +1,11 @@
-import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
+import { TextAttributes, imageInfo, type ScrollBoxRenderable } from "@opentui/core"
+import { useTerminalDimensions } from "@opentui/react"
 import { forwardRef, memo, useEffect, useMemo, useRef, useState } from "react"
 import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import { bytes, clock, dayLabel, fileName, host, quotePreview, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
 import type { Pending } from "../store"
-import { IMAGE_PREVIEW_CELLS, base64ToBytes, detectImageProtocol, isImageFile } from "../terminal-image"
+import { base64ToBytes, detectImageProtocol, isImageFile, previewCells } from "../terminal-image"
 import { gradientAt, gradientWave, theme } from "../theme"
 import { GradientText, spinner } from "./common"
 
@@ -16,9 +17,11 @@ const FILE_BADGE: Record<string, string> = { image: "IMG", video: "VID", audio: 
 // reachable from the TUI) and are cached per path for the session.
 const imageBytesCache = new Map<string, Promise<Uint8Array>>()
 const imageProtocol = detectImageProtocol()
+let herdrBlocksHintShown = false
 
 function ImagePreview(props: { file: FileRef }) {
   const { ctl } = useApp()
+  const dims = useTerminalDimensions()
   const [bytes, setBytes] = useState<Uint8Array | null>(null)
   const [failed, setFailed] = useState(false)
   useEffect(() => {
@@ -36,19 +39,41 @@ function ImagePreview(props: { file: FileRef }) {
     )
     return () => { live = false }
   }, [props.file.path])
+  useEffect(() => {
+    // Blocks are a coarse fallback; in herdr real pixels are one config
+    // flag away, so say so once instead of leaving a broken-looking image.
+    if (bytes && !herdrBlocksHintShown && imageProtocol.multiplexer === "herdr"
+      && imageProtocol.protocol === "blocks") {
+      herdrBlocksHintShown = true
+      ctl.toast(
+        "Ảnh đang render dạng blocks. Bật [experimental] kitty_graphics = true trong ~/.config/herdr/config.toml rồi chạy MUSE_CLI_IMAGE_PROTOCOL=kitty muse-cli tui để nét thật",
+        "info")
+    }
+  }, [bytes])
   if (failed) return null // the file chip below stays as the fallback
   if (!bytes) {
     return <text fg={theme.textFaint} selectable={false}>▣ loading image…</text>
   }
+  // Real aspect from the bytes, box as wide as the chat column allows:
+  // a fixed small box made detailed/dark images look sparse and broken.
+  let imgW: number | undefined, imgH: number | undefined
+  try {
+    const info = imageInfo(bytes)
+    imgW = info.width
+    imgH = info.height
+  } catch { /* unknown size: previewCells falls back */ }
+  const cells = previewCells(dims.width - 48, imgW, imgH)
   return (
-    <image
-      source={bytes}
-      protocol={imageProtocol.protocol === "off" ? "blocks" : imageProtocol.protocol}
-      fit="fit"
-      width={IMAGE_PREVIEW_CELLS.width}
-      height={IMAGE_PREVIEW_CELLS.height}
-      onError={() => setFailed(true)}
-    />
+    <box backgroundColor={theme.card} width={cells.width} height={cells.height}>
+      <image
+        source={bytes}
+        protocol={imageProtocol.protocol === "off" ? "blocks" : imageProtocol.protocol}
+        fit="fit"
+        width={cells.width}
+        height={cells.height}
+        onError={() => setFailed(true)}
+      />
+    </box>
   )
 }
 

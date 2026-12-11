@@ -26,6 +26,8 @@ const renderer = await createCliRenderer({
   exitOnCtrlC: false,
   backgroundColor: theme.bg,
   useMouse: true,
+  selectionBg: "#2F4B7C",
+  selectionFg: "#FFFFFF",
   targetFps: 60,
   onDestroy: () => {
     bridge.close()
