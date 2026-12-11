@@ -115,6 +115,28 @@ class ReadCookiesTest(unittest.TestCase):
         self.assertEqual(next(c["value"] for c in jar if c["name"] == "hatch_sess"), "P3")
         self.assertEqual(self.asked, ["Chrome Safe Storage"])
 
+    def test_read_all_logins_every_profile_keychain_once_expired_skipped(self):
+        self.chrome("Profile 4", [row(".muse.ai", "hatch_sess", "P4")])
+        self.chrome("Profile 7", [row(".muse.ai", "hatch_sess", "P7")])
+        # Expired before the patched now=1700000000.
+        self.chrome("Profile 9", [row(".muse.ai", "hatch_sess", "OLD",
+                                      expires=13300000000000000)])
+        self.firefox("work.default",
+                     [(".muse.ai", "hatch_sess", "FF", 9999999999)])
+        found = browsers.read_all_logins(key_for=self.key_for,
+                                         decrypt=fake_decrypt)
+        self.assertEqual(
+            [(r["browser"], r["profile"],
+              next(c["value"] for c in r["jar"]
+                   if c["name"] == "hatch_sess"))
+             for r in found["logins"]],
+            [("chrome", "Profile 4", "P4"), ("chrome", "Profile 7", "P7"),
+             ("firefox", "work.default", "FF")])
+        self.assertEqual(self.asked, ["Chrome Safe Storage"])
+        self.assertEqual(found["skipped"], [{
+            "browser": "chrome", "profile": "Profile 9",
+            "reason": "muse.ai login has expired"}])
+
     def test_no_login_never_touches_the_keychain(self):
         self.chrome("Default", [row(".muse.ai", "theme", "x")])
         with self.assertRaisesRegex(browsers.BrowserCookieError, "no muse.ai login"):

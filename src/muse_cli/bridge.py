@@ -44,7 +44,7 @@ FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_usage", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_usage", "accounts_sync_chrome", "account_refresh", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
@@ -1021,6 +1021,27 @@ class Backend:
     def m_account_rename(self, p):
         raise BadRequest("account_rename is handled by the supervisor")
 
+    def m_accounts_sync_chrome(self, p):
+        raise BadRequest("accounts_sync_chrome is handled by the supervisor")
+
+    def m_account_refresh(self, p):
+        """Reconnect after auto-import replaced this account's cookies."""
+        self.clear_caches()
+        usage_store.clear_usage_cache(self.account_id)
+        if self.voice is not None:
+            self.voice.stop()
+        self.voice_gateway.close()
+        self.voice_gateway = VoiceGateway(self._connect_voice)
+        self.drop_gw()
+        self._health = None
+        self.reconnect_at = None
+        try:
+            self.gw()
+        except Exception:
+            pass  # state event already emitted; tick() retries
+        return {"account_id": self.account_id,
+                "connection": self.state[0] if self.state else "connecting"}
+
     def account_row(self):
         state = self.state[0] if self.state else "connecting"
         cached = usage_store.cached_usage(self.account_id, cli.CONFIG_DIR)
@@ -1569,6 +1590,10 @@ class _Runtime:
             raise exc
         return outcome[1], outcome[2]
 
+    def enqueue(self, method, params):
+        """Fire-and-forget on the worker queue (nobody waits on the reply)."""
+        self.queue.put((method, params, queue.Queue(maxsize=1)))
+
     def close(self, timeout=2):
         self.stop.set()
         self.queue.put(None)  # wake an idle worker so join is fast
@@ -1581,12 +1606,25 @@ class _Runtime:
 class Supervisor:
     """Routes bridge requests to per-account runtimes; tags every event."""
 
-    def __init__(self, emit, demo=False, backends=None, active_id=None):
+    def __init__(self, emit, demo=False, backends=None, active_id=None,
+                 auto_import=None):
         self.emit = emit
         self.demo = demo
         self.clock = time.monotonic
         self.after = []
         self._after_local = threading.local()
+        # Auto-import Chrome-profile logins on first connect, in the
+        # background: the user signs each account in once in its own
+        # Chrome profile and the app picks them all up. On by default;
+        # MUSE_CLI_AUTO_IMPORT=0 turns it off. Injected fake backends
+        # (tests) never trigger a real browser scan unless asked.
+        if auto_import is None:
+            auto_import = backends is None and os.environ.get(
+                "MUSE_CLI_AUTO_IMPORT", "1").strip().lower() not in (
+                    "0", "false", "no", "off", "")
+        self.auto_import = bool(auto_import) and not demo
+        self._auto_sync_started = False
+        self._sync_lock = threading.Lock()
         # Guards runtimes/active_id/audio_owner: requests now arrive on
         # many threads (see serve), while per-account work stays serialized
         # on each runtime's own queue.
@@ -1697,6 +1735,10 @@ class Supervisor:
             return self._remove_account(params), []
         if method == "account_rename":
             return self._rename_account(params), []
+        if method == "accounts_sync_chrome":
+            return self._sync_chrome(params), []
+        if method == "connect":
+            self._maybe_auto_sync()
         # One microphone: stop goes to whoever owns the audio session.
         if method in ("dictation_stop", "voice_call_stop"):
             with self._lock:
@@ -1770,6 +1812,20 @@ class Supervisor:
                             row.setdefault("account_id", account_id)
         return result, after
 
+    def _spawn_runtime(self, acct):
+        """Start monitoring a newly registered account; caller holds _lock."""
+        cfg = cli.load_config(acct["id"])
+        backend = Backend(self._tagged(acct["id"]), cfg=cfg,
+                          account_id=acct["id"], account_label=acct["label"])
+        tagged = self._tagged(acct["id"])
+        backend.emit = tagged
+        backend.tracker.emit = tagged
+        backend.background = acct["id"] != self.active_id
+        runtime = _Runtime(backend)
+        self.runtimes[acct["id"]] = runtime
+        runtime.start()  # eager connect runs on its own thread
+        return backend
+
     def _add_account(self, params):
         if self.demo:
             raise BadRequest("demo accounts are fixed; add real accounts with "
@@ -1779,19 +1835,59 @@ class Supervisor:
             raise BadRequest("'label' must be a non-empty string")
         with self._lock:
             acct = account_store.add_account(cli.CONFIG_DIR, label)
-            cfg = cli.load_config(acct["id"])
-            backend = Backend(self._tagged(acct["id"]), cfg=cfg,
-                              account_id=acct["id"], account_label=acct["label"])
-            tagged = self._tagged(acct["id"])
-            backend.emit = tagged
-            backend.tracker.emit = tagged
-            backend.background = True
-            runtime = _Runtime(backend)
-            self.runtimes[acct["id"]] = runtime
-            runtime.start()  # eager connect runs on its own thread
+            backend = self._spawn_runtime(acct)
             return {"account": backend.account_row(),
                     "accounts": self.account_rows(),
                     "active_account_id": self.active_id}
+
+    def _maybe_auto_sync(self):
+        """First connect kicks off a background Chrome auto-import once.
+
+        It must not slow that connect down, so it runs on its own thread
+        and reports through the accounts_updated event when done."""
+        with self._lock:
+            if not self.auto_import or self._auto_sync_started:
+                return
+            self._auto_sync_started = True
+        threading.Thread(target=self._auto_sync, daemon=True,
+                         name="muse-auto-import").start()
+
+    def _auto_sync(self):
+        try:
+            self._sync_chrome({})
+        except Exception as e:
+            self.emit("log", {"level": "error",
+                              "text": f"Chrome account auto-import failed: {e}"})
+
+    def _sync_chrome(self, params):
+        if self.demo:
+            raise BadRequest("demo accounts are fixed; auto-import runs "
+                             "against real Chrome profiles")
+        dry_run = params.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise BadRequest("'dry_run' must be a boolean")
+        # Serialized: a manual sync and the background auto-sync must not
+        # register the same profile twice. Other requests are unaffected.
+        with self._sync_lock:
+            summary = cli.sync_chrome_accounts(dry_run=dry_run)
+            if not dry_run:
+                with self._lock:
+                    for row in summary["imported"]:
+                        if row["id"] and row["id"] not in self.runtimes:
+                            acct, _ = account_store.get_account(
+                                cli.CONFIG_DIR, row["id"])
+                            self._spawn_runtime(acct)
+                    for row in summary["updated"]:
+                        runtime = self.runtimes.get(row["id"])
+                        if runtime is not None:
+                            # Reconnect with the refreshed cookies on the
+                            # account's own queue; nobody waits on it here.
+                            runtime.enqueue("account_refresh", {})
+            result = {"accounts": self.account_rows(),
+                      "active_account_id": self.active_id,
+                      "summary": summary, **summary}
+        self.emit("accounts_updated", result)
+        return result
 
     def _remove_account(self, params):
         account_id = params.get("account_id")

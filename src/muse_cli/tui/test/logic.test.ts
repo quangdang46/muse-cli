@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
-import { Controller, countUnread, loginFailureDetail } from "../src/controller"
+import { Controller, chromeSyncText, countUnread } from "../src/controller"
 import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
@@ -123,13 +123,28 @@ describe("Controller", () => {
     expect(store.get().sessions.data!.length).toBe(3)
   })
 
-  test("auth failure shows the sign-in screen, login recovers", async () => {
+  test("auth failure shows the sign-in screen when Chrome has no login", async () => {
     const store = new Store()
-    const ctl = new Controller(new Bridge(createFakeTransport({ authFails: true })), store)
+    const ctl = new Controller(new Bridge(createFakeTransport({ authFails: true, chromeImport: false })), store)
     await ctl.boot()
     expect(store.get().phase).toBe("auth")
-    await ctl.login()
-    expect(store.get().phase).toBe("ready")
+    await ctl.syncChromeAccounts()
+    expect(store.get().phase).toBe("auth")
+    expect(store.get().toasts.some((t) => t.text.includes("No new muse.ai logins"))).toBe(true)
+  })
+
+  test("boot auto-imports accounts signed in in Chrome profiles", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    // Auto-sync runs in the background after boot; Research appears + toasts.
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
+    expect(fake.sent.some((r: any) => r.method === "accounts_sync_chrome")).toBe(true)
+    await until(() => store.get().toasts.some((t) => t.text.includes("Imported 1")))
+    // accounts_updated from a background import refreshes + toasts once.
+    fake.emitEvent("accounts_updated", { summary: { imported: 0, updated: 2, skipped: 1 } })
+    await until(() => store.get().toasts.some((t) => t.text.includes("updated 2")))
   })
 
   test("accounts switch state, background events badge, approvals aggregate", async () => {
@@ -137,7 +152,8 @@ describe("Controller", () => {
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
-    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work"])
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work", "research"])
     expect(store.get().activeAccountId).toBe("personal")
 
     await ctl.switchAccount("work")
@@ -254,7 +270,7 @@ describe("Controller", () => {
     await ctl.boot()
     await until(() => store.get().accounts.every((a) => a.usage_error === "usage service unavailable"))
     expect(store.get().phase).toBe("ready")
-    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work"])
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work", "research"])
     expect(store.get().toasts.some((t) => t.text.includes("usage service"))).toBe(false)
     expect(usageDetail(store.get().accounts[0]!)).toContain("unavailable")
   })
@@ -325,14 +341,16 @@ describe("Controller", () => {
     expect(fake.sent.some((r: any) => r.method === "account_check" && r.params.account_id === "work")).toBe(true)
     expect(fake.sent.some((r: any) => r.method === "account_usage" && r.params.account_id === "work")).toBe(true)
 
-    // Sign in again from the overview opens the Chrome sign-in prompt.
-    ctl.askLogin("work")
+    // Connect notice: sign in in any Chrome profile, then rescan. No
+    // manual-login buttons any more.
+    ctl.askConnect("work")
     const prompt = store.get().overlay
-    expect(prompt?.kind).toBe("login")
-    if (prompt?.kind === "login") {
+    expect(prompt?.kind).toBe("connect")
+    if (prompt?.kind === "connect") {
       expect(prompt.accountId).toBe("work")
-      expect(prompt.body).toContain("default browser")
-      expect(prompt.body).toContain("copy the sign-in URL")
+      expect(prompt.body).toContain("any Chrome profile")
+      expect(prompt.body).toContain("rescan")
+      expect(prompt.body).not.toContain("default browser")
     }
     ctl.openAccountsOverview()
 
@@ -353,15 +371,16 @@ describe("Controller", () => {
     expect(removed.text).toContain("purged")
     expect(fake.sent.find((r: any) => r.method === "account_remove")?.params)
       .toEqual({ account_id: "work", purge: true })
-    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal"])
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "research"])
     expect(store.get().activeAccountId).toBe("personal")
     expect(store.get().overlay?.kind).toBe("accounts")
 
     // Removing the last account is refused with a structured error notice.
-    const refused = await ctl.removeAccount("personal")
+    await ctl.removeAccount("personal")
+    const refused = await ctl.removeAccount("research")
     expect(refused.level).toBe("error")
     expect(refused.text).toContain("last account")
-    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal"])
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["research"])
     const afterRefusal = store.get().overlay
     if (afterRefusal?.kind === "accounts") expect(afterRefusal.notice?.level).toBe("error")
   })
@@ -383,7 +402,7 @@ describe("Controller", () => {
     expect(whenAgo(new Date(now - 2 * 3600_000).toISOString(), now)).toBe("2h ago")
   })
 
-  test("connection events keep sign-in status; login while ready force-reconnects", async () => {
+  test("connection events keep sign-in status; rescan reconnects an expired account", async () => {
     const fake = createFakeTransport()
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
@@ -403,14 +422,15 @@ describe("Controller", () => {
     fake.emitEvent("connection", { account_id: "work", state: "online" })
     await until(() => work().status === "signed_in")
 
-    // Login for the already-focused, already-ready account must reconnect,
-    // reopen the chat and refresh sessions instead of returning early.
-    store.set({ messages: [], sessions: { status: "idle" }, connection: "auth_needed" })
+    // A rescan that refreshes the focused account's expired login must
+    // reconnect, reopen the chat and refresh sessions.
+    store.set({ messages: [], sessions: { status: "idle" }, connection: "auth_needed",
+      accounts: store.get().accounts.map((a) => a.id === "personal" ? { ...a, has_cookies: false } : a) })
     const mark = fake.sent.length
-    await ctl.login("personal")
+    await ctl.syncChromeAccounts()
     const methods = fake.sent.slice(mark).map((r: any) => r.method)
-    expect(methods).toContain("login")
-    expect(methods.indexOf("connect")).toBeGreaterThan(methods.indexOf("login"))
+    expect(methods).toContain("accounts_sync_chrome")
+    expect(methods.indexOf("connect")).toBeGreaterThan(methods.indexOf("accounts_sync_chrome"))
     expect(methods).toContain("open")
     expect(methods).toContain("sessions")
     expect(fake.sent.slice(mark).find((r: any) => r.method === "connect").params.account_id).toBe("personal")
@@ -420,38 +440,35 @@ describe("Controller", () => {
     expect(store.get().sessions.data!.length).toBe(3)
   })
 
-  test("new account asks to Connect via Chrome; expired keeps its title", async () => {
+  test("new account asks to Connect via Chrome rescan; expired keeps its title", async () => {
     const fake = createFakeTransport()
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
 
     // Adding an account with no cookies yet: "Connect", not "expired",
-    // one action only, and no browser-profile scan is ever requested.
+    // and the notice only offers rescanning Chrome profiles.
     await ctl.addAccount("Trading")
-    await until(() => store.get().overlay?.kind === "login")
+    await until(() => store.get().overlay?.kind === "connect")
     const overlay = store.get().overlay as any
     expect(overlay.title).toBe("Connect Trading")
     expect(overlay.accountId).toBe("trading")
-    expect(fake.sent.some((r: any) => r.method === "login_profiles")).toBe(false)
+    expect(overlay.body).toContain("any Chrome profile")
 
-    // Choosing Chrome opens the dedicated login for this account.
-    void ctl.login(overlay.accountId, { browser: "dedicated" })
-    await until(() => fake.sent.some((r: any) => r.method === "login"))
-    const login = fake.sent.find((r: any) => r.method === "login")
-    expect(login.params).toEqual({ account_id: "trading", browser: "dedicated" })
-    await until(() => store.get().accounts.find((a) => a.id === "trading")!.has_cookies === true)
+    // Rescan imports/updates from Chrome; Trading connects and the
+    // notice closes itself. No manual login method is ever sent.
+    await ctl.syncChromeAccounts()
+    expect(fake.sent.some((r: any) => r.method === "login")).toBe(false)
+    expect(store.get().accounts.find((a) => a.id === "trading")!.has_cookies).toBe(true)
+    expect(store.get().overlay).toBeNull()
+    expect(store.get().toasts.some((t) => t.text.includes("updated 1"))).toBe(true)
 
     // An account that had cookies and lost its login still says "expired".
-    ctl.askLogin("work")
+    ctl.askConnect("work")
     const expired = store.get().overlay as any
-    expect(expired.kind).toBe("login")
+    expect(expired.kind).toBe("connect")
     expect(expired.title).toBe("Work: muse.ai login expired")
-    const mark = fake.sent.length
-    void ctl.login(expired.accountId, { browser: "dedicated" })
-    await until(() => fake.sent.slice(mark).some((r: any) => r.method === "login"))
-    expect(fake.sent.slice(mark).find((r: any) => r.method === "login").params)
-      .toEqual({ account_id: "work", browser: "dedicated" })
   })
 
   test("fresh account auth noise does not toast over the connect prompt", async () => {
@@ -460,7 +477,7 @@ describe("Controller", () => {
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
     await ctl.addAccount("Trading")
-    await until(() => store.get().overlay?.kind === "login")
+    await until(() => store.get().overlay?.kind === "connect")
     await ctl.switchAccount("personal")
     const toastsBefore = store.get().toasts.length
     fake.emitEvent("connection", { account_id: "trading", state: "auth_needed" })
@@ -478,6 +495,7 @@ describe("Controller", () => {
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
     ctl.accountTimeoutMs = 30
     const adding = ctl.addAccount("Trading")
     // Optimistic row + progress toast immediately, before the bridge answers.
@@ -490,7 +508,7 @@ describe("Controller", () => {
     expect(store.get().accounts.map((a) => a.id)).toContain("trading")
     expect(store.get().accounts.some((a) => a.id.startsWith("adding:"))).toBe(false)
     expect(store.get().activeAccountId).toBe("trading")
-    await until(() => store.get().overlay?.kind === "login")
+    await until(() => store.get().overlay?.kind === "connect")
     expect((store.get().overlay as any).title).toBe("Connect Trading")
   })
 
@@ -511,50 +529,38 @@ describe("Controller", () => {
     // despite the response timing out.
     const removed = await ctl.removeAccount("personal", false)
     expect(removed.level).toBe("ok")
-    expect(store.get().accounts.map((a) => a.id)).toEqual(["work"])
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["work", "research"])
     expect(store.get().activeAccountId).toBe("work")
     expect(store.get().overlay?.kind).toBe("accounts")
   })
 
-  test("dedicated login gives immediate feedback and surfaces bridge failure", async () => {
-    const fake = createFakeTransport({ loginFails: "could not open a browser: no Chrome or Firefox found" })
+  test("rescan gives immediate feedback and surfaces bridge failure", async () => {
+    const fake = createFakeTransport({ syncFails: "could not read Chrome profiles: profile is locked" })
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
-    const loggingIn = ctl.login("work", { browser: "dedicated" })
-    // Immediate feedback, before the bridge answers; focus moved without
-    // waiting for a connect round-trip.
-    expect(store.get().toasts.some((t) => t.text.includes("Opening Chrome"))).toBe(true)
-    expect(store.get().phaseDetail).toContain("Opening Chrome")
-    expect(store.get().activeAccountId).toBe("work")
-    await loggingIn
-    expect(store.get().loginBusy).toBe(false)
+    const scanning = ctl.syncChromeAccounts()
+    expect(store.get().toasts.some((t) => t.text.includes("Scanning Chrome profiles"))).toBe(true)
+    expect(store.get().syncBusy).toBe(true)
+    await scanning
+    expect(store.get().syncBusy).toBe(false)
     expect(store.get().toasts.some((t) =>
-      t.level === "error" && t.text.includes("no Chrome or Firefox found"))).toBe(true)
-    // Back at the connect prompt, not a dead end.
-    await until(() => store.get().overlay?.kind === "login")
+      t.level === "error" && t.text.includes("profile is locked"))).toBe(true)
   })
 
-  test("login failure detail keeps the reason; default-browser fallback is sent", async () => {
-    // A generic tail must not bury the actual Chrome error above it.
-    const detail = loginFailureDetail(
-      "opening Chrome for account www\n" +
-      "Chrome exited early (code 21): profile is locked by pid 123\n" +
-      "Sign-in failed. Log in at muse.ai in your browser, then try again.")
-    expect(detail).toContain("Chrome exited early (code 21)")
-    expect(detail).not.toContain("Sign-in failed. Log in")
-
+  test("chrome sync summary text; build identity lands in the store", async () => {
+    expect(chromeSyncText({ imported: 2, updated: 1, skipped: 0 })).toBe("Imported 2, updated 1 accounts from Chrome")
+    expect(chromeSyncText({ imported: 1, updated: 0, skipped: 2 })).toBe("Imported 1 account from Chrome")
+    expect(chromeSyncText({ imported: 0, updated: 0, skipped: 3 })).toContain("No new")
     const fake = createFakeTransport()
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
-    // Build identity from ready/connect lands in the store for the footer.
     expect(store.get().version).toBe("0.0.0-test")
     expect(store.get().bridgePath).toBe("/fake/bridge.py")
-    await ctl.login("work", { browser: "default" })
-    expect(fake.sent.find((r: any) => r.method === "login")?.params)
-      .toEqual({ account_id: "work", browser: "default" })
-    expect(store.get().toasts.some((t) => t.text.includes("default browser"))).toBe(true)
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
+    expect(ctl.runSlash("/rescan")).toBe(true)
+    await until(() => fake.sent.filter((r: any) => r.method === "accounts_sync_chrome").length >= 2)
   })
 
   test("openUrl hands only web links to the system opener", () => {

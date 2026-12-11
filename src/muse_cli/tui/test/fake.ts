@@ -17,8 +17,10 @@ export type FakeOptions = {
   usageFails?: boolean
   /** Extra response delay per bridge method, to simulate a slow bridge. */
   methodDelayMs?: Record<string, number>
-  /** login answers ok:false with this log instead of signing in. */
-  loginFails?: string
+  /** accounts_sync_chrome fails with this message. */
+  syncFails?: string
+  /** Chrome profiles hold an extra muse.ai login to import (default true). */
+  chromeImport?: boolean
 }
 
 const now = Date.now()
@@ -171,12 +173,33 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           ? { account_id: acct, label: accounts.find((a) => a.id === acct)?.label ?? acct, ...row }
           : { account_id: acct, label: acct, usage: null, error: "not connected" }
       }
-      case "login": {
-        if (opts.loginFails) return { ok: false, log: opts.loginFails, account_id: acct, accounts, active_account_id: acct }
-        authed = true
-        const row = accounts.find((a) => a.id === acct)
-        if (row) Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
-        return { ok: true, log: "saved 4 muse.ai cookies", account_id: acct, accounts, active_account_id: acct }
+      case "accounts_sync_chrome": {
+        if (opts.syncFails) throw { kind: "bad_request", message: opts.syncFails }
+        let imported = 0, updated = 0
+        // Expired/never-connected accounts whose login is in Chrome get refreshed.
+        for (const row of accounts) {
+          if (row.has_cookies === false) {
+            Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
+            updated++
+          }
+        }
+        if (!authed && opts.chromeImport !== false) {
+          authed = true
+          const row = accounts[0]
+          if (row) Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
+          updated++
+        }
+        if (opts.chromeImport !== false && !accounts.some((a) => a.id === "research")) {
+          byAccount.research = fakeData()
+          approvalsByAccount.research = []
+          accounts.push({ id: "research", label: "Research", status: "signed_in", connection: "online", has_cookies: true,
+            identity_name: "Research Muse", vm_id: "vm-research", unread: 0, approvals: 0, thinking: false,
+            last_used_at: null, last_checked_at: Math.floor(now / 1000),
+            cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: 86 })
+          imported = 1
+        }
+        return { accounts, active_account_id: accountId,
+          summary: { imported, updated, skipped: accounts.length - imported - updated } }
       }
       case "sessions":
         return { sessions: data().sessions }

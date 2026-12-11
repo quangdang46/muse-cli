@@ -875,6 +875,148 @@ def cmd_accounts_refresh(args):
     out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
 
 
+def _session_identity(info):
+    """(name, email) from an /api/session payload, wherever they hide."""
+    if not isinstance(info, dict):
+        return None, None
+    name = email = None
+    for node in (info, info.get("user"), info.get("identity"),
+                 info.get("account")):
+        if not isinstance(node, dict):
+            continue
+        name = name or node.get("name") or node.get("identity_name") \
+            or node.get("display_name")
+        email = email or node.get("email")
+    return (name if isinstance(name, str) and name.strip() else None,
+            email if isinstance(email, str) and email.strip() else None)
+
+
+def _jar_header(jar):
+    return "; ".join(f"{c['name']}={c['value']}" for c in jar)
+
+
+def sync_chrome_accounts(dry_run=False):
+    """Auto-import every browser profile's muse.ai login as an account.
+
+    The user signs each account in once in its own Chrome profile; this
+    detects those logins, probes each for its vm_id, dedupes profiles
+    holding the same account (newest cookie wins), refreshes the cookies
+    of accounts already registered for that vm, and registers the rest.
+    Nothing is ever deleted, and cookie values never enter the summary.
+    """
+    found = browsers.read_all_logins()
+    summary = {"imported": [], "updated": [],
+               "skipped": list(found.get("skipped") or [])}
+    if dry_run:
+        summary["dry_run"] = True
+
+    # Probe each detected login for the account it belongs to.
+    probed = []
+    for login in found.get("logins") or []:
+        row = {"browser": login["browser"], "profile": login["profile"]}
+        try:
+            info = fetch_session_info(_jar_header(login["jar"]))
+        except Exception as e:
+            summary["skipped"].append(
+                {**row, "reason": f"could not verify login: {e}"})
+            continue
+        vm_id = info.get("vm_id") if isinstance(info, dict) else None
+        if not vm_id:
+            summary["skipped"].append(
+                {**row, "reason": "muse.ai did not return a vm_id"})
+            continue
+        name, email = _session_identity(info)
+        probed.append({**login, "vm_id": vm_id, "identity_name": name,
+                       "email": email})
+
+    # Several profiles can hold the same account: keep the newest cookie.
+    by_vm = {}
+    for login in probed:
+        current = by_vm.get(login["vm_id"])
+        rank = login["expires"] or float("inf")
+        if current is None or rank > (current["expires"] or float("inf")):
+            if current is not None:
+                summary["skipped"].append({
+                    "browser": current["browser"],
+                    "profile": current["profile"],
+                    "reason": "same muse.ai account as "
+                              f"{login['browser']} ({login['profile']}); "
+                              "kept the newer login"})
+            by_vm[login["vm_id"]] = login
+        else:
+            summary["skipped"].append({
+                "browser": login["browser"], "profile": login["profile"],
+                "reason": "same muse.ai account as "
+                          f"{current['browser']} ({current['profile']}); "
+                          "kept the newer login"})
+
+    # Map vm_id -> registered account, probing saved logins whose vm was
+    # never recorded (the legacy default) so they refresh instead of
+    # registering a duplicate.
+    accounts, _active = account_store.list_accounts(CONFIG_DIR)
+    known = {a["vm_id"]: a for a in accounts if a.get("vm_id")}
+    for acct in accounts:
+        if acct.get("vm_id"):
+            continue
+        cookies_file = account_store.account_paths(
+            CONFIG_DIR, acct)["cookies_file"]
+        if acct["id"] == "default" and COOKIES_FILE != os.path.join(
+                CONFIG_DIR, "cookies.txt"):
+            cookies_file = COOKIES_FILE
+        if not os.path.isfile(cookies_file):
+            continue
+        vm_id = _probe_vm_id(cookies_file)
+        if vm_id and vm_id not in known:
+            known[vm_id] = acct
+            if not dry_run:
+                account_store.mark_checked(CONFIG_DIR, acct["id"],
+                                           status="signed_in", vm_id=vm_id)
+
+    for login in by_vm.values():
+        base = {"browser": login["browser"], "profile": login["profile"],
+                "vm_id": login["vm_id"],
+                "identity_name": login["identity_name"]}
+        acct = known.get(login["vm_id"])
+        if acct is not None:
+            if not dry_run:
+                paths = account_store.account_paths(CONFIG_DIR, acct)
+                cookies_file = paths["cookies_file"]
+                if acct["id"] == "default" and COOKIES_FILE != os.path.join(
+                        CONFIG_DIR, "cookies.txt"):
+                    cookies_file = COOKIES_FILE
+                account_store.write_cookie_jar(cookies_file, login["jar"])
+                usage_store.clear_usage_cache(acct["id"])
+                _drop_tokens(paths["tokens_file"])
+                account_store.mark_checked(
+                    CONFIG_DIR, acct["id"], status="signed_in",
+                    vm_id=login["vm_id"],
+                    identity_name=login["identity_name"])
+            summary["updated"].append(
+                {**base, "id": acct["id"], "label": acct["label"]})
+            continue
+        label = login["identity_name"] or login["email"] or \
+            f"{login['browser'].title()} {login['profile']}"
+        if dry_run:
+            summary["imported"].append({**base, "id": None, "label": label})
+            continue
+        acct = account_store.add_account(CONFIG_DIR, label)
+        paths = account_store.account_paths(CONFIG_DIR, acct)
+        account_store.write_cookie_jar(paths["cookies_file"], login["jar"])
+        usage_store.clear_usage_cache(acct["id"])
+        _drop_tokens(paths["tokens_file"])
+        account_store.mark_checked(CONFIG_DIR, acct["id"],
+                                   status="signed_in", vm_id=login["vm_id"],
+                                   identity_name=login["identity_name"])
+        known[login["vm_id"]] = acct
+        summary["imported"].append(
+            {**base, "id": acct["id"], "label": acct["label"]})
+    return summary
+
+
+def cmd_accounts_sync_chrome(args):
+    out(sync_chrome_accounts(dry_run=bool(getattr(args, "dry_run", False))))
+
+
 def _doctor_account(acct, active_id, probe, dedicated):
     public = _account_row(acct, active_id)
     row = {**public, "identity": None, "error": None, "probed": probe,
@@ -2420,6 +2562,13 @@ def build_parser():
     p.add_argument("--overwrite", action="store_true",
                    help="replace the cookies of the existing account with this label")
     p.set_defaults(fn=cmd_accounts_import)
+    p = a.add_parser("sync-chrome",
+                     help="auto-import every Chrome profile's muse.ai "
+                          "login as an account (the main way to add "
+                          "accounts: sign in once per Chrome profile)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="report what would be imported/updated, write nothing")
+    p.set_defaults(fn=cmd_accounts_sync_chrome)
     p = a.add_parser("import-connector", help="import accounts from muse-ai-connector")
     p.add_argument("--from", dest="from_dir", default="~/.muse-bridge")
     p.add_argument("--overwrite", action="store_true",

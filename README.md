@@ -248,7 +248,8 @@ muse-cli tui                                      # the full-screen app (`--demo
 muse-cli chat                                     # plain line-by-line chat
 muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
 muse-cli accounts list                            # every muse.ai account and its sign-in status
-muse-cli accounts add work --browser dedicated    # opens a browser window on work's own profile; sign in there
+muse-cli accounts sync-chrome                     # auto-import every Chrome profile's muse.ai login as an account (--dry-run to preview)
+muse-cli accounts add work --browser dedicated    # manual alternative: opens a browser window on work's own profile; sign in there
 muse-cli accounts login work --browser default    # fallback: opens muse.ai in your default browser, waits for the login
 muse-cli accounts add work --profile <profile>    # or add from an existing browser profile (`auth profiles` lists them)
 muse-cli --account work status                    # any command, on one account (or MUSE_CLI_ACCOUNT=work)
@@ -336,16 +337,14 @@ dependencies, which takes a few seconds once per release.
   another, and watch both replies land. Background replies and approvals
   badge and toast without stealing focus, approvals from all accounts collect
   in one picker labelled by account, and one account's expired login never
-  blocks the others. Add accounts with **+ Add** in the list: the first
-  choice opens a fresh Chrome window on that account's own dedicated profile
-  (kept under its account dir and reused next time) and connects itself once
-  you finish signing in at muse.ai there — no pre-made browser profile
-  needed, and another account's login can never be picked by mistake. Or
-  pick an existing browser profile, or use
-  `muse-cli accounts add <label> --browser dedicated`; if that window
-  will not open, `--browser default` opens https://muse.ai/ in your
-  default browser instead and waits for the login to appear or change
-  there (copy the URL by hand if no window appears). Each account
+  blocks the others. The main way to add accounts is auto-import: sign
+  each account in once in its own Chrome profile, and the app detects
+  every profile's muse.ai login on startup and imports it as an account
+  (profiles holding the same account are deduped, known accounts get
+  their cookies refreshed, nothing is deleted; `MUSE_CLI_AUTO_IMPORT=0`
+  turns the startup scan off, and `muse-cli accounts sync-chrome` runs it
+  on demand). Manual sign-in (`accounts add --browser dedicated` /
+  `--browser default`) remains as a fallback. Each account
   keeps its own login, token cache, chats and last-open chat under
   `~/.config/muse-cli/accounts/<id>/` (the original login stays as the
   `default` account in the config root).

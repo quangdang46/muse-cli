@@ -877,5 +877,189 @@ class HealthAndOverviewTest(unittest.TestCase):
                                  "signed_out" if code else "unknown")
 
 
+class SyncChromeTest(unittest.TestCase):
+    """Auto-import: Chrome profiles already signed in become accounts."""
+
+    def login(self, profile, value, expires=4102444800, browser="chrome"):
+        return {"browser": browser, "profile": profile, "expires": expires,
+                "jar": [{"name": "hatch_sess", "value": value,
+                         "domain": ".muse.ai", "path": "/", "secure": True,
+                         "expires": expires}]}
+
+    def sync(self, tmp, found, sessions, dry_run=False):
+        def fetch(cookies):
+            for marker, info in sessions.items():
+                if marker in cookies:
+                    if isinstance(info, Exception):
+                        raise info
+                    return info
+            raise AuthError("api/session -> 401 (cookies expired?)")
+        with patch.object(cli, "CONFIG_DIR", tmp), \
+                patch.object(cli, "COOKIES_FILE",
+                             os.path.join(tmp, "cookies.txt")), \
+                patch.object(cli.browsers, "read_all_logins",
+                             return_value=found), \
+                patch.object(cli, "fetch_session_info", side_effect=fetch):
+            return cli.sync_chrome_accounts(dry_run=dry_run)
+
+    def test_imports_new_updates_known_dedupes_and_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "Work")
+            accounts.mark_checked(tmp, "work", status="signed_in",
+                                  vm_id="vm-work")
+            found = {"logins": [
+                        self.login("Profile 4", "new-work", expires=4102444800),
+                        self.login("Profile 7", "trading-old", expires=4000000000),
+                        self.login("Profile 8", "trading-new", expires=4200000000),
+                        self.login("Profile 9", "dead")],
+                     "skipped": [{"browser": "chrome", "profile": "Profile 2",
+                                  "reason": "muse.ai login has expired"}]}
+            sessions = {"new-work": {"vm_id": "vm-work"},
+                        "trading-old": {"vm_id": "vm-trading"},
+                        "trading-new": {"vm_id": "vm-trading",
+                                        "user": {"name": "Trading Muse",
+                                                 "email": "t@example.com"}},
+                        "dead": AuthError("api/session -> 401")}
+            summary = self.sync(tmp, found, sessions)
+            self.assertEqual(
+                [(r["id"], r["label"]) for r in summary["imported"]],
+                [("trading-muse", "Trading Muse")])
+            self.assertEqual(
+                [(r["id"], r["profile"]) for r in summary["updated"]],
+                [("work", "Profile 4")])
+            reasons = {(r["profile"], r["reason"])
+                       for r in summary["skipped"]}
+            self.assertIn(("Profile 2", "muse.ai login has expired"), reasons)
+            self.assertTrue(any(p == "Profile 7" and "same muse.ai account" in r
+                                for p, r in reasons))
+            self.assertTrue(any(p == "Profile 9" and "401" in r
+                                for p, r in reasons))
+            # Newest duplicate wins; values never enter the summary.
+            with open(os.path.join(tmp, "accounts", "trading-muse",
+                                   "cookies.txt")) as fh:
+                self.assertIn("hatch_sess\ttrading-new", fh.read())
+            with open(os.path.join(tmp, "accounts", "work",
+                                   "cookies.txt")) as fh:
+                self.assertIn("hatch_sess\tnew-work", fh.read())
+            self.assertNotIn("trading-new", json.dumps(summary))
+            rows, _ = accounts.list_accounts(tmp)
+            trading = next(r for r in rows if r["id"] == "trading-muse")
+            self.assertEqual((trading["status"], trading["vm_id"],
+                              trading["identity_name"]),
+                             ("signed_in", "vm-trading", "Trading Muse"))
+            # A second sync updates both, imports nothing, deletes nothing.
+            again = self.sync(tmp, found, sessions)
+            self.assertEqual(again["imported"], [])
+            self.assertEqual({r["id"] for r in again["updated"]},
+                             {"work", "trading-muse"})
+            self.assertEqual(len(accounts.list_accounts(tmp)[0]), 3)
+
+    def test_legacy_default_refreshes_instead_of_duplicating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.write_cookie_jar(os.path.join(tmp, "cookies.txt"), [
+                {"name": "hatch_sess", "value": "old-default",
+                 "domain": ".muse.ai", "expires": 4102444800}])
+            found = {"logins": [self.login("Default", "fresh-default")],
+                     "skipped": []}
+            sessions = {"old-default": {"vm_id": "vm-main"},
+                        "fresh-default": {"vm_id": "vm-main",
+                                          "email": "me@example.com"}}
+            summary = self.sync(tmp, found, sessions)
+            self.assertEqual(summary["imported"], [])
+            self.assertEqual([r["id"] for r in summary["updated"]],
+                             ["default"])
+            self.assertEqual(len(accounts.list_accounts(tmp)[0]), 1)
+
+    def test_label_falls_back_to_browser_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found = {"logins": [self.login("Profile 4", "solo")],
+                     "skipped": []}
+            summary = self.sync(tmp, found, {"solo": {"vm_id": "vm-solo"}})
+            self.assertEqual(summary["imported"][0]["label"],
+                             "Chrome Profile 4")
+
+    def test_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            found = {"logins": [self.login("Profile 4", "solo")],
+                     "skipped": []}
+            summary = self.sync(tmp, found, {"solo": {"vm_id": "vm-solo"}},
+                                dry_run=True)
+            self.assertTrue(summary["dry_run"])
+            self.assertEqual(summary["imported"][0]["id"], None)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "accounts.json")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "accounts")))
+
+    def test_bridge_sync_spawns_runtime_and_emits_accounts_updated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            default = make_backend("default", FakeGW("vm-default"))
+            default.cfg["config_dir"] = tmp
+            found = {"logins": [self.login("Profile 4", "solo")],
+                     "skipped": []}
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "COOKIES_FILE",
+                                 os.path.join(tmp, "cookies.txt")), \
+                    patch.object(cli.browsers, "read_all_logins",
+                                 return_value=found), \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-solo",
+                                               "name": "Solo"}), \
+                    patch.object(cli, "connect",
+                                 return_value=FakeGW("vm-solo")):
+                sup = bridge.Supervisor(
+                    lambda n, d: events.append((n, d)),
+                    backends=[default], active_id="default")
+                try:
+                    res = sup.dispatch("accounts_sync_chrome", {})
+                    self.assertEqual([r["id"] for r in res["summary"]["imported"]],
+                                     ["solo"])
+                    self.assertEqual([r["id"] for r in res["accounts"]],
+                                     ["default", "solo"])
+                    self.assertIn("solo", sup.runtimes)
+                    updated = [d for n, d in events
+                               if n == "accounts_updated"]
+                    self.assertEqual(len(updated), 1)
+                    self.assertEqual(
+                        [r["id"] for r in updated[0]["accounts"]],
+                        ["default", "solo"])
+                finally:
+                    sup.close()
+
+    def test_auto_import_runs_once_in_background_on_first_connect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            default = make_backend("default", FakeGW("vm-default"))
+            default.cfg["config_dir"] = tmp
+            found = {"logins": [self.login("Profile 4", "solo")],
+                     "skipped": []}
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "COOKIES_FILE",
+                                 os.path.join(tmp, "cookies.txt")), \
+                    patch.object(cli.browsers, "read_all_logins",
+                                 return_value=found) as scan, \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-solo"}), \
+                    patch.object(cli, "connect",
+                                 return_value=FakeGW("vm-solo")):
+                sup = bridge.Supervisor(
+                    lambda n, d: events.append((n, d)),
+                    backends=[default], active_id="default",
+                    auto_import=True)
+                try:
+                    sup.dispatch("connect", {"account_id": "default"})
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not any(
+                            n == "accounts_updated" for n, _d in events):
+                        time.sleep(0.02)
+                    self.assertTrue(any(n == "accounts_updated"
+                                        for n, _d in events))
+                    self.assertIn("chrome-profile-4", sup.runtimes)
+                    sup.dispatch("connect", {"account_id": "default"})
+                    time.sleep(0.1)
+                    self.assertEqual(scan.call_count, 1)
+                finally:
+                    sup.close()
+
+
 if __name__ == "__main__":
     unittest.main()
