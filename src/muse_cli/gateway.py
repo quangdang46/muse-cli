@@ -86,6 +86,45 @@ class GatewayError(RuntimeError):
         self.payload = payload
 
 
+class TransientError(GatewayError):
+    """The connection died or timed out; reconnecting may just work.
+
+    The message is user-facing and clean: a raw CurlError dumps libcurl
+    internals (and connection URLs can carry tokens), so it never
+    reaches the UI.
+    """
+
+    def __init__(self, message="Mất kết nối tới Muse."):
+        RuntimeError.__init__(self, message)
+        self.status = -1
+        self.payload = {"error": message}
+
+
+# libcurl codes that mean "the wire went away", not "the server said no":
+# couldnt-connect, operation-timedout, ssl-connect-error, got-nothing,
+# send-error, recv-error, partial-file, http2-stream, http3.
+TRANSIENT_CURL_CODES = {7, 28, 35, 52, 55, 56, 18, 92, 95}
+
+
+def is_transient(err):
+    """True when reconnecting and retrying is the right response.
+
+    Auth refusals and 4xx gateway answers are not transient: retrying
+    them only repeats the refusal.
+    """
+    if isinstance(err, TransientError):
+        return True
+    if isinstance(err, AuthError):
+        return False
+    if isinstance(err, TimeoutError):
+        return True
+    if isinstance(err, CurlError):
+        return getattr(err, "code", None) in TRANSIENT_CURL_CODES
+    if isinstance(err, GatewayError):
+        return err.status in RETRYABLE_UPGRADE_STATUS
+    return isinstance(err, (ConnectionError, BrokenPipeError))
+
+
 def _hatch_headers(cookies, access_token=None):
     h = {
         "User-Agent": UA,
@@ -298,10 +337,14 @@ class Gateway:
         except (WebSocketTimeout, rq.exceptions.Timeout):
             self.close()
             raise TimeoutError("gateway handshake timed out") from None
+        except CurlError:
+            self.close()
+            raise TransientError() from None
         except BaseException:
             self.close()
             raise
         self.noise = noise
+        self.dead = False   # set when the wire dies; bridge reconnects
         self.stream = 1
         self._send_lock = threading.Lock()
         self._recv_lock = threading.Lock()
@@ -314,7 +357,11 @@ class Gateway:
         fr = NoiseTransportFrame(chunk_id=chunk_id, chunk_index=0, total_chunks=1,
                                  payload=outer.SerializeToString())
         with self._send_lock:
-            self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+            try:
+                self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+            except CurlError:
+                self.dead = True
+                raise TransientError() from None
 
     def _read_frame(self, deadline=None):
         # Serialized so two threads can never interleave ws.recv / Noise
@@ -332,7 +379,14 @@ class Gateway:
                 try:
                     data, _flags = self.ws.recv(timeout=remaining)
                 except WebSocketTimeout:
+                    self.dead = True
                     raise TimeoutError("gateway response timed out") from None
+                except CurlError:
+                    # WS_RECV recv-failure/timeout on an idle-dead socket:
+                    # the classic "Not sent: CurlError ..." dump. Clean
+                    # transient instead; the caller reconnects + retries.
+                    self.dead = True
+                    raise TransientError() from None
                 pt = bytes(self.noise.decrypt(bytes(data)))
                 ntf = NoiseTransportFrame()
                 ntf.ParseFromString(pt)

@@ -84,6 +84,13 @@ chat / feed / goals / ideas / sessions / ...
   "vm_resolution_issue":{"kind":"retryable"}}` while the VM restarts. The
   client raises a clean error (not KeyError); retry, or wake a known VM id
   via `MUSE_VM_ID=<id> muse-cli wake`.
+- Idle WebSockets die silently server-side: the next `ws.recv` fails with
+  libcurl `WS_RECV` recv-failure/timeout (curl 56/28). The client maps
+  those to a clean transient error, drops the socket, redials, and retries
+  a send at most twice. `chat.stream` has no idempotency key, so a failure
+  after the frame may have landed is verified against `chat.history` for
+  the user echo past the baseline before any resend; unverifiable sends
+  ask the user to check the transcript instead of duplicating.
 - Concurrent `_read_frame` calls from two threads split frames and corrupt
   the stateful Noise decrypt (fatal BAD_DECRYPT). `Gateway` serializes
   receives with a lock as a backstop, but callers must still keep exactly
