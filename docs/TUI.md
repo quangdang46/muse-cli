@@ -26,6 +26,13 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   account) and tags every event with `account_id`. Background accounts poll
   unread/approvals/idle history at a slower cadence; sends always poll fast.
   One account signing out or going offline never blocks the others.
+  Requests are handled concurrently (one thread per request line, responses
+  matched by `id` and may arrive out of order): a minutes-long dedicated
+  login or usage lookup never queues `account_add`, `account_remove`,
+  `ping`, or another account's requests behind it. Ordering is preserved
+  per account, because each account's requests still serialize on its
+  runtime queue. `shutdown`/EOF answers immediately and exits after a
+  short grace period even if a login is still waiting.
   Dictation and voice calls are global singletons (one microphone): starting
   one while another account owns audio is a `bad_request`, and stop routes
   to the owning account. Dictation
@@ -272,7 +279,7 @@ because every account's main chat is `session_id: null`.
 | `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, identity_name, last_used_at, last_checked_at, has_cookies, cookie_expires_at (epoch seconds, null for session/no cookie), usage_percent (cached, may be null), unread, approvals, thinking |
 | `account_check` | `{"account_id"?}` | sign-in probe for one account |
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
-| `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses the default account and removing the last account. Demo accounts are removed in memory |
+| `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses only removing the last remaining account (the default account can be removed while others remain). Demo accounts are removed in memory |
 | `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
 | `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
 | `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "expires"}]}`; browser profiles holding a muse.ai login (no cookie values, nothing decrypted), for the sign-in picker. Demo mode returns an empty list |

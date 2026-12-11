@@ -13,6 +13,7 @@ Nothing here needs Node.js or a debugging port, and the browser can stay closed.
 import ctypes
 import glob
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -330,49 +331,55 @@ def login_profiles():
 
 
 # -- dedicated sign-in window -------------------------------------------------
-# Like muse-ai-connector: each account gets its own browser profile, the user
-# signs in at muse.ai in a window opened for that account alone, and we poll
-# that profile's cookie store until the login lands. No pre-existing browser
-# profile is needed and another account's profile can never be read by mistake.
+# Like muse-ai-connector (playwright-core + persistent Chrome profile): each
+# account gets its own Chrome profile, the user signs in at muse.ai in a
+# window opened for that account alone, and we poll the cookies over the
+# DevTools protocol until the login lands. No browser profile is scanned, no
+# cookie database is decrypted, and another account's profile can never be
+# read by mistake. Works the same on macOS, Linux and Windows.
 
 LOGIN_URL = "https://muse.ai/"
 DEDICATED_TIMEOUT = 600   # seconds to finish signing in, as in the connector
 DEDICATED_POLL = 1.0
 
-# Chromium executables on macOS, in preference order. Only these can be read
-# back afterwards (Safe Storage key in the login keychain).
+
+def _app_paths(app, exe):
+    # Apps may live in /Applications or the per-user ~/Applications.
+    return (f"/Applications/{app}/Contents/MacOS/{exe}",
+            os.path.expanduser(f"~/Applications/{app}/Contents/MacOS/{exe}"))
+
+
+# Chromium-family executables, in preference order, per platform.
 CHROMIUM_APPS = {
-    "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "brave": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    "edge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "chromium": "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "chrome": _app_paths("Google Chrome.app", "Google Chrome") + (
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    "brave": _app_paths("Brave Browser.app", "Brave Browser") + (
+        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",),
+    "edge": _app_paths("Microsoft Edge.app", "Microsoft Edge") + (
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+    "arc": _app_paths("Arc.app", "Arc"),
+    "chromium": _app_paths("Chromium.app", "Chromium"),
 }
-FIREFOX_APPS = [
-    "/Applications/Firefox.app/Contents/MacOS/firefox",
-    r"C:\Program Files\Mozilla Firefox\firefox.exe",
-    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
-]
-
-
-def _firefox_exe():
-    for name in ("firefox", "firefox-esr"):
-        exe = shutil.which(name)
-        if exe:
-            return exe
-    for path in FIREFOX_APPS:
-        if os.path.isfile(path):
-            return path
-    return None
+CHROMIUM_COMMANDS = {
+    "chrome": ("google-chrome", "google-chrome-stable", "chrome"),
+    "brave": ("brave-browser", "brave"),
+    "edge": ("microsoft-edge", "microsoft-edge-stable"),
+    "chromium": ("chromium", "chromium-browser"),
+}
 
 
 def _find_dedicated_browser():
-    if supported():
-        for name, exe in CHROMIUM_APPS.items():
-            if os.path.isfile(exe):
-                return "chromium", name, exe
-    exe = _firefox_exe()
-    if exe:
-        return "firefox", "firefox", exe
+    """(name, executable) of a Chrome/Chromium-family browser, or None."""
+    for name, paths in CHROMIUM_APPS.items():
+        for exe in paths:
+            if os.path.isfile(exe) and os.access(exe, os.X_OK):
+                return name, exe
+        for command in CHROMIUM_COMMANDS.get(name, ()):
+            exe = shutil.which(command)
+            if exe:
+                return name, exe
     return None
 
 
@@ -380,128 +387,26 @@ def dedicated_browser_info():
     """Which browser a dedicated sign-in would open, for `doctor`."""
     found = _find_dedicated_browser()
     if found:
-        kind, name, _exe = found
-        return {"available": True, "browser": name, "kind": kind, "error": None}
+        return {"available": True, "browser": found[0], "kind": "chromium",
+                "error": None}
     return {"available": False, "browser": None, "kind": None,
-            "error": "no Chrome, Brave, Edge, Chromium or Firefox found"
-                     if supported() else
-                     "no Firefox found (Chromium cookies cannot be read "
-                     "back off macOS)"}
+            "error": "no Chrome or Chromium browser found; install Google "
+                     "Chrome to sign in with a dedicated window"}
 
 
 def _dedicated_browser():
-    """(kind, name, executable): Chromium on macOS, Firefox elsewhere."""
     found = _find_dedicated_browser()
     if found:
         return found
-    if supported():
-        raise BrowserCookieError(
-            "no Chrome, Brave, Edge, Chromium or Firefox found to open a "
-            "sign-in window; install one, or sign in in a browser profile "
-            "and pick it from the profile list")
     raise BrowserCookieError(
-        "no Firefox found to open a sign-in window (Chromium cookies cannot "
-        "be read back off macOS); install Firefox, or sign in in a browser "
-        "profile and pick it from the profile list / use agent-browser")
+        "no Chrome or Chromium browser found to open a sign-in window; "
+        "install Google Chrome and try again")
 
 
 def _valid_sess(jar, now=None):
     now = time.time() if now is None else now
     return any(c["name"] == "hatch_sess" and c.get("value")
                and (not c.get("expires") or c["expires"] > now) for c in jar)
-
-
-def _firefox_jar(path):
-    now = time.time()
-    rows = _muse_rows(path, FIREFOX_SQL)
-    jar = [{"name": name, "domain": host, "path": cpath or "/", "secure": bool(secure),
-            "expires": _firefox_expires(expiry), "value": value or ""}
-           for host, name, cpath, secure, expiry, value in rows]
-    return [c for c in jar if not c["expires"] or c["expires"] > now]
-
-
-def _chromium_store(profile_dir):
-    for rel in ("Default/Network/Cookies", "Default/Cookies"):
-        path = os.path.join(profile_dir, rel)
-        if os.path.isfile(path):
-            return path
-    return None
-
-
-def _dedicated_jar(kind, name, profile_dir, key_for, decrypt, key_cache):
-    """The profile's jar once a valid hatch_sess is in it, else None."""
-    if kind == "firefox":
-        path = os.path.join(profile_dir, "cookies.sqlite")
-        if not os.path.isfile(path):
-            return None
-        try:
-            jar = _firefox_jar(path)
-        except BrowserCookieError:
-            return None   # store still being created/locked; keep polling
-        return jar if _valid_sess(jar) else None
-    path = _chromium_store(profile_dir)
-    if not path:
-        return None
-    try:
-        rows = [r for r in _muse_rows(path)
-                if not r[4] or _expires(r[4]) > time.time()]
-    except BrowserCookieError:
-        return None
-    if not any(r[1] == "hatch_sess" and (r[5] or r[6]) for r in rows):
-        return None
-    if "key" not in key_cache:
-        _, service, account = BROWSERS[name]
-        key_cache["key"] = key_for(service, account)
-    key = key_cache["key"]
-    jar = [{"name": cname, "domain": host, "path": cpath or "/",
-            "secure": bool(secure), "expires": _expires(expires),
-            "value": _decrypt(blob, key, host, decrypt) if blob else value}
-           for host, cname, cpath, secure, expires, value, blob in rows]
-    return jar if _valid_sess(jar) else None
-
-
-def read_dedicated_profile(profile_dir, key_for=_safe_storage_key,
-                           decrypt=_aes_cbc_decrypt):
-    """Re-read the login from an account's dedicated profile, no window.
-
-    The connector's session keeper re-exports from the per-account profile;
-    this is the same move for a login that was refreshed in that profile
-    since the last export. Raises BrowserCookieError with the remedy when
-    the profile has no usable sign-in yet.
-    """
-    if os.path.isfile(os.path.join(profile_dir, "cookies.sqlite")):
-        jar = _dedicated_jar("firefox", "firefox", profile_dir,
-                             key_for, decrypt, {})
-        if jar:
-            return jar, "dedicated firefox profile"
-        raise BrowserCookieError(
-            "the dedicated browser profile has no muse.ai sign-in yet; "
-            "run `muse-cli accounts login <id> --browser dedicated` and "
-            "sign in there first")
-    if _chromium_store(profile_dir):
-        # The profile does not record which Chromium made it; the installed
-        # ones go first, a wrong Safe Storage key just fails to decrypt.
-        names = [n for n, exe in CHROMIUM_APPS.items() if os.path.isfile(exe)]
-        names += [n for n in BROWSERS if n not in names]
-        errors = []
-        for name in names:
-            try:
-                jar = _dedicated_jar("chromium", name, profile_dir,
-                                     key_for, decrypt, {})
-            except BrowserCookieError as e:
-                errors.append(str(e))
-                continue
-            if jar:
-                return jar, f"dedicated {name} profile"
-        raise BrowserCookieError(
-            "the dedicated browser profile has no muse.ai sign-in yet; "
-            "run `muse-cli accounts login <id> --browser dedicated` and "
-            "sign in there first"
-            + (f" ({'; '.join(errors)})" if errors else ""))
-    raise BrowserCookieError(
-        f"no dedicated browser profile at {profile_dir} yet; run "
-        "`muse-cli accounts login <id> --browser dedicated` to create one "
-        "and sign in there")
 
 
 def _close_browser(proc):
@@ -518,50 +423,208 @@ def _close_browser(proc):
             pass
 
 
-def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
-                    launch=subprocess.Popen, key_for=_safe_storage_key,
-                    decrypt=_aes_cbc_decrypt, sleep=time.sleep,
-                    clock=time.monotonic):
-    """Open a browser window on this account's own profile; wait for sign-in.
+def _cdp_ws_connect(url, timeout):
+    from curl_cffi.requests import WebSocket
+    ws = WebSocket()
+    ws.connect(url, timeout=timeout)
+    return ws
 
-    Returns (jar, source) like read_cookies. The profile directory is kept
-    (mode 0700) so the next sign-in reopens the same profile, already signed
-    in. Raises BrowserCookieError on timeout or if the window is closed
-    first; nothing is written anywhere by this function.
-    """
-    if timeout is None:
-        timeout = float(os.environ.get("MUSE_CLI_LOGIN_TIMEOUT") or DEDICATED_TIMEOUT)
-    kind, name, exe = _dedicated_browser()
+
+class _Cdp:
+    """One DevTools-protocol connection; only cookie reads are used."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.next_id = 0
+
+    def cookies(self, timeout):
+        self.next_id += 1
+        request_id = self.next_id
+        self.ws.send_bytes(json.dumps(
+            {"id": request_id, "method": "Storage.getCookies",
+             "params": {}}).encode(), timeout=timeout)
+        while True:
+            data, _flags = self.ws.recv(timeout=timeout)
+            message = json.loads(bytes(data).decode("utf-8", "replace"))
+            if message.get("id") != request_id:
+                continue   # a DevTools event, not our reply
+            if "error" in message:
+                raise BrowserCookieError(
+                    f"DevTools cookie read failed: {message['error']}")
+            return message.get("result", {}).get("cookies", [])
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def _jar_from_cdp(cookies):
+    now = time.time()
+    jar = []
+    for cookie in cookies or []:
+        domain = str(cookie.get("domain") or "").lower()
+        if domain not in ("muse.ai", ".muse.ai"):
+            continue
+        expires = cookie.get("expires") or 0
+        expires = int(expires) if expires and expires > 0 else 0
+        if expires and expires <= now:
+            continue
+        jar.append({"name": cookie.get("name") or "", "domain": domain,
+                    "path": cookie.get("path") or "/",
+                    "secure": bool(cookie.get("secure")),
+                    "expires": expires,
+                    "value": cookie.get("value") or ""})
+    return jar
+
+
+def _devtools_ws_url(profile_dir):
+    """ws:// URL from the DevToolsActivePort file Chrome writes, or None."""
+    try:
+        with open(os.path.join(profile_dir, "DevToolsActivePort")) as fh:
+            lines = fh.read().splitlines()
+        port = int(lines[0].strip())
+        path = lines[1].strip() if len(lines) > 1 else ""
+    except (OSError, ValueError, IndexError):
+        return None
+    return f"ws://127.0.0.1:{port}{path}"
+
+
+def _launch_dedicated(name, exe, profile_dir, launch, headless=False):
     os.makedirs(profile_dir, mode=0o700, exist_ok=True)
     try:
         os.chmod(profile_dir, 0o700)
     except OSError:
         pass
-    if kind == "chromium":
-        argv = [exe, f"--user-data-dir={profile_dir}", "--no-first-run",
-                "--no-default-browser-check", LOGIN_URL]
-    else:
-        argv = [exe, "-profile", profile_dir, "-no-remote", LOGIN_URL]
+    # A stale port file from an earlier window must not be mistaken for
+    # this launch's DevTools endpoint.
     try:
-        proc = launch(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.remove(os.path.join(profile_dir, "DevToolsActivePort"))
+    except OSError:
+        pass
+    argv = [exe, f"--user-data-dir={profile_dir}",
+            "--remote-debugging-port=0", "--no-first-run",
+            "--no-default-browser-check"]
+    if headless:
+        argv.append("--headless=new")
+    else:
+        argv.append("--new-window")
+    argv.append(LOGIN_URL)
+    try:
+        return launch(argv, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL)
     except OSError as e:
-        raise BrowserCookieError(f"could not open {name} for sign-in: {e}") from None
-    key_cache = {}
+        raise BrowserCookieError(
+            f"could not open {name} for sign-in: {e}") from None
+
+
+def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
+                    launch=subprocess.Popen, ws_connect=_cdp_ws_connect,
+                    sleep=time.sleep, clock=time.monotonic):
+    """Open Chrome on this account's own profile; wait for sign-in.
+
+    Returns (jar, source) like read_cookies. Cookies are read over the
+    DevTools protocol, so nothing is decrypted and no other profile is
+    touched. The profile directory is kept (mode 0700) so the next sign-in
+    reopens the same profile, already signed in.
+    """
+    if timeout is None:
+        timeout = float(os.environ.get("MUSE_CLI_LOGIN_TIMEOUT")
+                        or DEDICATED_TIMEOUT)
+    name, exe = _dedicated_browser()
+    proc = _launch_dedicated(name, exe, profile_dir, launch)
     deadline = clock() + timeout
+    cdp = None
     try:
         while True:
-            jar = _dedicated_jar(kind, name, profile_dir, key_for, decrypt, key_cache)
-            if jar:
-                return jar, f"dedicated {name} profile"
+            if cdp is None:
+                url = _devtools_ws_url(profile_dir)
+                if url:
+                    try:
+                        cdp = _Cdp(ws_connect(url, timeout=10))
+                    except Exception:
+                        cdp = None   # DevTools not up yet; keep polling
+            if cdp is not None:
+                try:
+                    jar = _jar_from_cdp(cdp.cookies(timeout=max(poll, 2)))
+                except BrowserCookieError:
+                    raise
+                except Exception:
+                    cdp.close()
+                    cdp = None   # window may be restarting; reconnect
+                    jar = []
+                if _valid_sess(jar):
+                    return jar, f"dedicated {name} profile"
             if proc.poll() is not None:
                 raise BrowserCookieError(
-                    "the sign-in browser window was closed before sign-in "
-                    "finished; nothing was saved, try again")
+                    "the sign-in Chrome window was closed before sign-in "
+                    f"finished (browser exited with code {proc.poll()}); "
+                    "nothing was saved. If a window for this account is "
+                    "already open, close it and try again")
             if clock() >= deadline:
                 raise BrowserCookieError(
-                    f"timed out after {int(timeout)}s waiting for sign-in at "
-                    "muse.ai in the dedicated browser window; nothing was "
-                    "saved. The profile is kept, so retrying reopens it")
+                    f"timed out after {int(timeout)}s waiting for sign-in "
+                    "at muse.ai in the dedicated Chrome window; nothing "
+                    "was saved. The profile is kept, so retrying reopens it")
             sleep(poll)
     finally:
+        if cdp is not None:
+            cdp.close()
+        _close_browser(proc)
+
+
+def read_dedicated_profile(profile_dir, timeout=30, poll=DEDICATED_POLL,
+                           launch=subprocess.Popen,
+                           ws_connect=_cdp_ws_connect, sleep=time.sleep,
+                           clock=time.monotonic):
+    """Re-read the login from an account's dedicated profile, no window.
+
+    Headless Chrome on the same profile, cookies over DevTools — the
+    connector's session-keeper re-export. Raises BrowserCookieError with
+    the remedy when the profile has no usable sign-in yet.
+    """
+    if not os.path.isdir(profile_dir):
+        raise BrowserCookieError(
+            f"no dedicated browser profile at {profile_dir} yet; run "
+            "`muse-cli accounts login <id> --browser dedicated` to create "
+            "one and sign in there")
+    name, exe = _dedicated_browser()
+    proc = _launch_dedicated(name, exe, profile_dir, launch, headless=True)
+    deadline = clock() + timeout
+    cdp = None
+    try:
+        while True:
+            if cdp is None:
+                url = _devtools_ws_url(profile_dir)
+                if url:
+                    try:
+                        cdp = _Cdp(ws_connect(url, timeout=10))
+                    except Exception:
+                        cdp = None
+            if cdp is not None:
+                try:
+                    jar = _jar_from_cdp(cdp.cookies(timeout=max(poll, 2)))
+                except BrowserCookieError:
+                    raise
+                except Exception:
+                    cdp.close()
+                    cdp = None
+                    jar = []
+                if _valid_sess(jar):
+                    return jar, f"dedicated {name} profile"
+                raise BrowserCookieError(
+                    "the dedicated browser profile has no muse.ai sign-in "
+                    "yet; run `muse-cli accounts login <id> --browser "
+                    "dedicated` and sign in there first")
+            if proc.poll() is not None or clock() >= deadline:
+                raise BrowserCookieError(
+                    "could not read the dedicated browser profile (its "
+                    "Chrome window may still be open); close it and retry, "
+                    "or sign in again with `muse-cli accounts login <id> "
+                    "--browser dedicated`")
+            sleep(poll)
+    finally:
+        if cdp is not None:
+            cdp.close()
         _close_browser(proc)

@@ -572,6 +572,7 @@ class Backend:
         self.voice = None
         self.voice_gateway = VoiceGateway(self._connect_voice)
         self.after = []
+        self._after_local = threading.local()
         self._health = None
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -813,14 +814,27 @@ class Backend:
 
     # -- requests ----------------------------------------------------------
     def later(self, name, data):
-        self.after.append((name, data))
+        # Events that must follow this request's response. Captured per
+        # dispatch (thread-local) so concurrent requests never share a list.
+        events = getattr(self._after_local, "events", None)
+        (events if events is not None else self.after).append((name, data))
 
     def dispatch(self, method, params):
+        return self.dispatch_with_after(method, params)[0]
+
+    def dispatch_with_after(self, method, params):
         if method not in METHODS:
             raise BadRequest(f"unknown method '{method}'")
         if not isinstance(params, dict):
             raise BadRequest("params must be an object")
-        return getattr(self, "m_" + method)(params)
+        events = []
+        self._after_local.events = events
+        try:
+            result = getattr(self, "m_" + method)(params)
+        finally:
+            self._after_local.events = None
+        self.after = events
+        return result, events
 
     def _add_account(self, params):
         if self.demo:
@@ -1384,7 +1398,8 @@ class _Runtime:
             if item is not None:
                 method, params, reply = item
                 try:
-                    reply.put(("ok", backend.dispatch(method, params)))
+                    result, after = backend.dispatch_with_after(method, params)
+                    reply.put(("ok", result, after))
                 except Exception as e:
                     try:
                         error = backend.error_of(e)
@@ -1395,6 +1410,16 @@ class _Runtime:
                 backend.tick()
             except Exception as e:
                 backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
+        # Answer anything still queued so no caller waits forever on a
+        # removed/stopped account.
+        while True:
+            try:
+                item = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                exc = BadRequest(f"account '{backend.account_id}' was removed")
+                item[2].put(("error", exc, backend.error_of(exc)))
         backend.close()
 
     def call(self, method, params):
@@ -1405,12 +1430,15 @@ class _Runtime:
             _tag, exc, error = outcome
             exc.error_dict = error
             raise exc
-        return outcome[1]
+        return outcome[1], outcome[2]
 
-    def close(self):
+    def close(self, timeout=2):
         self.stop.set()
-        if self.thread.is_alive():
-            self.thread.join(timeout=5)
+        self.queue.put(None)  # wake an idle worker so join is fast
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            # Bounded: a worker stuck in a long login/connect is a daemon
+            # and finishes (silenced) on its own; removal must not hang.
+            self.thread.join(timeout=timeout)
 
 
 class Supervisor:
@@ -1421,6 +1449,11 @@ class Supervisor:
         self.demo = demo
         self.clock = time.monotonic
         self.after = []
+        self._after_local = threading.local()
+        # Guards runtimes/active_id/audio_owner: requests now arrive on
+        # many threads (see serve), while per-account work stays serialized
+        # on each runtime's own queue.
+        self._lock = threading.RLock()
         self.audio_owner = None
         self.runtimes = {}
         if backends is None:
@@ -1457,30 +1490,33 @@ class Supervisor:
         def emit(name, data):
             if isinstance(data, dict):
                 data = {**data, "account_id": account_id}
-                if name == "dictation" and data.get("state") in ("done", "error"):
-                    if self.audio_owner == account_id:
-                        self.audio_owner = None
-                if name == "voice_call" and data.get("state") in ("ended", "error"):
-                    if self.audio_owner == account_id:
-                        self.audio_owner = None
+                if name in ("dictation", "voice_call") and data.get("state") in (
+                        "done", "error", "ended"):
+                    with self._lock:
+                        if self.audio_owner == account_id:
+                            self.audio_owner = None
             self.emit(name, data)
         return emit
 
     def _set_focus(self, account_id):
-        self.active_id = account_id
-        for aid, runtime in self.runtimes.items():
-            runtime.backend.background = aid != account_id
+        with self._lock:
+            self.active_id = account_id
+            for aid, runtime in self.runtimes.items():
+                runtime.backend.background = aid != account_id
 
     def account_rows(self):
+        with self._lock:
+            runtimes = list(self.runtimes.items())
+            active_id = self.active_id
         rows = []
         registry = {}
         if not self.demo:
             accounts, _active = account_store.list_accounts(cli.CONFIG_DIR)
-            registry = {a["id"]: account_store.public_account(cli.CONFIG_DIR, a, self.active_id)
+            registry = {a["id"]: account_store.public_account(cli.CONFIG_DIR, a, active_id)
                         for a in accounts}
-        for aid, runtime in self.runtimes.items():
+        for aid, runtime in runtimes:
             row = {**registry.get(aid, {}), **runtime.backend.account_row()}
-            row["active"] = aid == self.active_id
+            row["active"] = aid == active_id
             rows.append(row)
         return rows
 
@@ -1488,43 +1524,69 @@ class Supervisor:
         account_id = params.get("account_id") if isinstance(params, dict) else None
         if account_id is not None and not isinstance(account_id, str):
             raise BadRequest("'account_id' must be a string")
-        account_id = account_id or self.active_id
-        runtime = self.runtimes.get(account_id)
+        with self._lock:
+            account_id = account_id or self.active_id
+            runtime = self.runtimes.get(account_id)
         if runtime is None:
             raise BadRequest(f"unknown account '{account_id}'")
         return account_id, runtime
 
     def dispatch(self, method, params):
+        return self.dispatch_with_after(method, params)[0]
+
+    def dispatch_with_after(self, method, params):
+        """Route one request; returns (result, events to send after it).
+
+        Safe to call from many threads at once: supervisor state is locked
+        only for short bookkeeping, and the (possibly minutes-long) account
+        work runs on that account's runtime queue, so a slow login/usage/
+        connect on one account never queues account_add, account_remove,
+        ping or another account's requests behind it.
+        """
         if method not in METHODS:
             raise BadRequest(f"unknown method '{method}'")
         if not isinstance(params, dict):
             raise BadRequest("params must be an object")
-        self.after = []
         if method == "ping":
-            return {"pong": True}
+            return {"pong": True}, []
         if method == "shutdown":
-            return {}
+            return {}, []
         if method == "accounts":
-            return {"accounts": self.account_rows(), "active_account_id": self.active_id}
+            return {"accounts": self.account_rows(),
+                    "active_account_id": self.active_id}, []
         if method == "account_add":
-            return self._add_account(params)
+            return self._add_account(params), []
         if method == "account_remove":
-            return self._remove_account(params)
+            return self._remove_account(params), []
         if method == "account_rename":
-            return self._rename_account(params)
+            return self._rename_account(params), []
         # One microphone: stop goes to whoever owns the audio session.
-        if method in ("dictation_stop", "voice_call_stop") and self.audio_owner:
-            params = {**params, "account_id": self.audio_owner}
+        if method in ("dictation_stop", "voice_call_stop"):
+            with self._lock:
+                owner = self.audio_owner
+            if owner:
+                params = {**params, "account_id": owner}
         account_id, runtime = self._runtime(params)
-        if method in ("dictation_start", "voice_call_start"):
-            if self.audio_owner and self.audio_owner != account_id:
-                owner = self.runtimes[self.audio_owner].backend
-                raise BadRequest(f"audio is busy on account '{owner.account_label}'")
+        audio_start = method in ("dictation_start", "voice_call_start")
+        if audio_start:
+            with self._lock:
+                if self.audio_owner and self.audio_owner != account_id:
+                    owner = self.runtimes.get(self.audio_owner)
+                    label = owner.backend.account_label if owner else self.audio_owner
+                    raise BadRequest(f"audio is busy on account '{label}'")
+                # Reserve before the (slow) start so a concurrent start on
+                # another account cannot also pass the check.
+                self.audio_owner = account_id
         if method == "connect":
             self._set_focus(account_id)
+        after = []
         try:
-            result = runtime.call(method, params)
+            result, after = runtime.call(method, params)
         except Exception as e:
+            if audio_start:
+                with self._lock:
+                    if self.audio_owner == account_id:
+                        self.audio_owner = None
             if method != "connect":
                 raise
             # One account failing to sign in must not hide the others.
@@ -1534,14 +1596,13 @@ class Supervisor:
                       "vm_id": None, "identity": None,
                       "chat": chat_of(st.get("session_id"), st.get("title")),
                       "auth_error" if isinstance(e, AuthError) else "connection_error": str(e)}
-        if method in ("dictation_start", "voice_call_start"):
-            self.audio_owner = account_id
         if method in ("dictation_stop", "voice_call_stop") and params.get("cancel"):
-            self.audio_owner = None
-        backend = runtime.backend
-        self.after = [(name, {**data, "account_id": account_id} if isinstance(data, dict) else data)
-                      for name, data in backend.after]
-        backend.after = []
+            with self._lock:
+                if self.audio_owner == account_id:
+                    self.audio_owner = None
+        after = [(name, {**data, "account_id": account_id}
+                  if isinstance(data, dict) else data)
+                 for name, data in after]
         if isinstance(result, dict) and method in ("connect", "login", "account_check"):
             result = {**result, "accounts": self.account_rows(),
                       "active_account_id": self.active_id}
@@ -1552,7 +1613,7 @@ class Supervisor:
                     for row in rows:
                         if isinstance(row, dict):
                             row.setdefault("account_id", account_id)
-        return result
+        return result, after
 
     def _add_account(self, params):
         if self.demo:
@@ -1561,19 +1622,21 @@ class Supervisor:
         label = params.get("label")
         if not isinstance(label, str) or not label.strip():
             raise BadRequest("'label' must be a non-empty string")
-        acct = account_store.add_account(cli.CONFIG_DIR, label)
-        cfg = cli.load_config(acct["id"])
-        backend = Backend(self._tagged(acct["id"]), cfg=cfg,
-                          account_id=acct["id"], account_label=acct["label"])
-        tagged = self._tagged(acct["id"])
-        backend.emit = tagged
-        backend.tracker.emit = tagged
-        runtime = _Runtime(backend)
-        self.runtimes[acct["id"]] = runtime
-        backend.background = True
-        runtime.start()
-        return {"account": backend.account_row(), "accounts": self.account_rows(),
-                "active_account_id": self.active_id}
+        with self._lock:
+            acct = account_store.add_account(cli.CONFIG_DIR, label)
+            cfg = cli.load_config(acct["id"])
+            backend = Backend(self._tagged(acct["id"]), cfg=cfg,
+                              account_id=acct["id"], account_label=acct["label"])
+            tagged = self._tagged(acct["id"])
+            backend.emit = tagged
+            backend.tracker.emit = tagged
+            backend.background = True
+            runtime = _Runtime(backend)
+            self.runtimes[acct["id"]] = runtime
+            runtime.start()  # eager connect runs on its own thread
+            return {"account": backend.account_row(),
+                    "accounts": self.account_rows(),
+                    "active_account_id": self.active_id}
 
     def _remove_account(self, params):
         account_id = params.get("account_id")
@@ -1582,21 +1645,23 @@ class Supervisor:
         purge = params.get("purge", False)
         if not isinstance(purge, bool):
             raise BadRequest("'purge' must be a boolean")
-        runtime = self.runtimes.get(account_id)
-        if runtime is None:
-            raise BadRequest(f"unknown account '{account_id}'")
-        if len(self.runtimes) <= 1:
-            raise BadRequest("cannot remove the last account")
-        if not self.demo and account_id == "default":
-            raise BadRequest("the default account holds the legacy login "
-                             "files and cannot be removed; rename it instead")
-        # Stop the runtime before touching the registry/files, and silence
-        # it first so a blocked worker cannot emit for a removed account.
-        runtime.backend.emit = lambda name, data: None
-        runtime.backend.tracker.emit = runtime.backend.emit
-        if self.audio_owner == account_id:
-            self.audio_owner = None
-        del self.runtimes[account_id]
+        with self._lock:
+            runtime = self.runtimes.get(account_id)
+            if runtime is None:
+                raise BadRequest(f"unknown account '{account_id}'")
+            if len(self.runtimes) <= 1:
+                raise BadRequest("cannot remove the last account")
+            # Claim it atomically, silence it first so a blocked worker
+            # cannot emit for a removed account, then stop it outside the
+            # lock (bounded join: a busy worker never hangs removal).
+            runtime.backend.emit = lambda name, data: None
+            runtime.backend.tracker.emit = runtime.backend.emit
+            if self.audio_owner == account_id:
+                self.audio_owner = None
+            del self.runtimes[account_id]
+            was_active = self.active_id == account_id
+            if was_active:
+                self._set_focus(next(iter(self.runtimes)))
         runtime.close()
         if not self.demo:
             try:
@@ -1605,14 +1670,11 @@ class Supervisor:
             except account_store.AccountError as e:
                 raise BadRequest(str(e)) from None
             usage_store.clear_usage_cache(account_id)
-        if self.active_id == account_id:
-            # Focus moves to the first remaining account.
-            self._set_focus(next(iter(self.runtimes)))
-            if not self.demo:
-                try:
-                    account_store.set_active(cli.CONFIG_DIR, self.active_id)
-                except account_store.AccountError:
-                    pass
+        if was_active and not self.demo:
+            try:
+                account_store.set_active(cli.CONFIG_DIR, self.active_id)
+            except account_store.AccountError:
+                pass
         return {"accounts": self.account_rows(),
                 "active_account_id": self.active_id}
 
@@ -1623,20 +1685,21 @@ class Supervisor:
             raise BadRequest("'account_id' must be a non-empty string")
         if not isinstance(label, str) or not label.strip():
             raise BadRequest("'label' must be a non-empty string")
-        runtime = self.runtimes.get(account_id)
-        if runtime is None:
-            raise BadRequest(f"unknown account '{account_id}'")
         label = label.strip()
-        if not self.demo:
-            try:
-                account_store.rename_account(cli.CONFIG_DIR, account_id, label)
-            except account_store.AccountError as e:
-                raise BadRequest(str(e)) from None
-        runtime.backend.account_label = label
-        if runtime.backend.cfg is not None:
-            runtime.backend.cfg["account_label"] = label
-        return {"accounts": self.account_rows(),
-                "active_account_id": self.active_id}
+        with self._lock:
+            runtime = self.runtimes.get(account_id)
+            if runtime is None:
+                raise BadRequest(f"unknown account '{account_id}'")
+            if not self.demo:
+                try:
+                    account_store.rename_account(cli.CONFIG_DIR, account_id, label)
+                except account_store.AccountError as e:
+                    raise BadRequest(str(e)) from None
+            runtime.backend.account_label = label
+            if runtime.backend.cfg is not None:
+                runtime.backend.cfg["account_label"] = label
+            return {"accounts": self.account_rows(),
+                    "active_account_id": self.active_id}
 
     def error_of(self, e):
         return getattr(e, "error_dict", None) or {
@@ -1650,12 +1713,25 @@ class Supervisor:
         pass  # each runtime thread ticks its own backend
 
     def close(self):
-        for runtime in self.runtimes.values():
-            runtime.close()
+        with self._lock:
+            runtimes = list(self.runtimes.values())
+        threads = [threading.Thread(target=r.close, daemon=True)
+                   for r in runtimes]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=3)
 
 
 def handle(backend, writer, raw):
-    """Answer one request line; False when the bridge should exit."""
+    """Answer one request line; False when the bridge should exit.
+
+    Safe to run concurrently for many lines: dispatch returns this
+    request's own after-events, and the Writer serializes protocol lines.
+    Responses may therefore arrive out of order; the app matches by id.
+    Ordering is preserved where it matters — requests for one account
+    still serialize on that account's runtime queue.
+    """
     try:
         req = json.loads(raw)
     except ValueError as e:
@@ -1666,21 +1742,30 @@ def handle(backend, writer, raw):
     try:
         if not isinstance(method, str):
             raise BadRequest("a request is an object with 'id' and 'method'")
-        result = backend.dispatch(method, req.get("params") or {})
+        result, after = backend.dispatch_with_after(method, req.get("params") or {})
     except Exception as e:
-        backend.after.clear()
         writer.send({"id": rid, "error": backend.error_of(e)})
         return True
     writer.send({"id": rid, "result": result})
-    for name, data in backend.after:
+    for name, data in after:
         writer.event(name, data)
-    backend.after.clear()
     return method != "shutdown"
 
 
-def serve(backend, fd, writer):
-    """Read requests from file descriptor fd until EOF or `shutdown`."""
+def serve(backend, fd, writer, grace=2.0):
+    """Read requests from file descriptor fd until EOF or `shutdown`.
+
+    Each request runs on its own thread. This matters: a dedicated-browser
+    login can wait ten minutes and a usage hash discovery a minute, and
+    neither may queue account_add/account_remove/ping (or another
+    account's work) behind it — that queueing is what made adding an
+    account take minutes and time out in the app. Per-account ordering
+    still holds via each runtime's queue.
+    """
     q = queue.Queue()
+    stop = threading.Event()
+    workers = set()
+    workers_lock = threading.Lock()
 
     def reader():
         # os.read, not sys.stdin: a daemon thread blocked inside a buffered
@@ -1703,9 +1788,19 @@ def serve(backend, fd, writer):
         finally:
             q.put(None)
 
+    def work(raw):
+        try:
+            if not handle(backend, writer, raw):
+                stop.set()  # shutdown: its response is already written
+        except Exception:
+            pass  # handle() answers its own errors; never kill serve
+        finally:
+            with workers_lock:
+                workers.discard(threading.current_thread())
+
     threading.Thread(target=reader, daemon=True).start()
     try:
-        while True:
+        while not stop.is_set():
             timeout = min(1.0, max(0.01, backend.next_wake() - backend.clock()))
             try:
                 raw = q.get(timeout=timeout)
@@ -1713,13 +1808,26 @@ def serve(backend, fd, writer):
                 raw = ""
             if raw is None:
                 break
-            if raw and not handle(backend, writer, raw):
-                break
+            if raw:
+                t = threading.Thread(target=work, args=(raw,), daemon=True)
+                with workers_lock:
+                    workers.add(t)
+                t.start()
             try:
                 backend.tick()
             except Exception as e:
                 backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
     finally:
+        # Give in-flight requests a bounded chance to write their response,
+        # then close regardless: a minutes-long login must not hang exit.
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            with workers_lock:
+                pending = [t for t in workers if t.is_alive()]
+            if not pending:
+                break
+            for t in pending:
+                t.join(timeout=max(0.01, deadline - time.monotonic()))
         backend.close()
 
 

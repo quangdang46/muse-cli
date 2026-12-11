@@ -12,10 +12,13 @@ export type FakeOptions = {
   failFirstSend?: boolean
   voiceCallFails?: boolean | "auth"
   voiceStopStale?: boolean
-  loginProfiles?: { browser: string; profile: string; expires?: string | number | null }[]
   /** account_usage answers by account id; null usage + error simulates failure. */
   usage?: Record<string, { usage: any; error: string | null }>
   usageFails?: boolean
+  /** Extra response delay per bridge method, to simulate a slow bridge. */
+  methodDelayMs?: Record<string, number>
+  /** login answers ok:false with this log instead of signing in. */
+  loginFails?: string
 }
 
 const now = Date.now()
@@ -135,7 +138,6 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       case "account_remove": {
         const i = accounts.findIndex((a) => a.id === params.account_id)
         if (i < 0) throw { kind: "bad_request", message: `unknown account '${params.account_id}'` }
-        if (params.account_id === "default") throw { kind: "bad_request", message: "the default account can't be removed" }
         if (accounts.length <= 1) throw { kind: "bad_request", message: "can't remove the last account" }
         accounts.splice(i, 1)
         delete byAccount[params.account_id]
@@ -168,12 +170,8 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           ? { account_id: acct, label: accounts.find((a) => a.id === acct)?.label ?? acct, ...row }
           : { account_id: acct, label: acct, usage: null, error: "not connected" }
       }
-      case "login_profiles":
-        return { profiles: opts.loginProfiles ?? [
-          { browser: "firefox", profile: "personal.default", expires: Date.now() + 30 * 24 * 3600_000 },
-          { browser: "chrome", profile: "Profile 1", expires: Date.now() + 10 * 24 * 3600_000 },
-        ] }
       case "login": {
+        if (opts.loginFails) return { ok: false, log: opts.loginFails, account_id: acct, accounts, active_account_id: acct }
         authed = true
         const row = accounts.find((a) => a.id === acct)
         if (row) Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
@@ -334,13 +332,23 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
     send(line) {
       const req = JSON.parse(line)
       sent.push(req)
+      const extra = opts.methodDelayMs?.[req.method] ?? 0
+      // A slow method still does its work promptly; only the response
+      // queues. That is the real bridge failure mode behind
+      // "account_add took longer than 30 s" for a created account.
+      let outcome: any
+      if (extra > 0) {
+        try { outcome = { id: req.id, result: handle(req.method, req.params ?? {}) } }
+        catch (e: any) { outcome = { id: req.id, error: { kind: e.kind ?? "internal", message: e.message ?? String(e), status: e.status, code: e.code } } }
+      }
       setTimeout(() => {
+        if (outcome) return emit(outcome)
         try {
           emit({ id: req.id, result: handle(req.method, req.params ?? {}) })
         } catch (e: any) {
           emit({ id: req.id, error: { kind: e.kind ?? "internal", message: e.message ?? String(e), status: e.status, code: e.code } })
         }
-      }, delay)
+      }, delay + extra)
     },
     onLine(cb) {
       lineCbs.push(cb)

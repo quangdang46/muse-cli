@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks, usageDetail } from "./format"
-import type { Account, Approval, ApprovalOption, Chat, Events, LoginProfile, Message, Methods, Task, TaskRun } from "./protocol"
+import type { Account, Approval, ApprovalOption, Chat, Events, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -31,10 +31,12 @@ export class Controller {
   /** Per-account UI state, swapped in/out on switch; backends stay live. */
   private snapshots = new Map<string, Partial<State>>()
   private generation = 0
-  /** Account whose sign-in prompt is being prepared, to dedupe askLogin calls. */
-  private loginAskFor: string | null = null
   private usageTimer?: ReturnType<typeof setInterval>
   private usagePending = new Set<string>()
+  /** Account management can queue behind slow gateway work in the bridge;
+   *  30 s was short enough to toast "account_add took longer than 30 s"
+   *  while the bridge was still creating the account. Tests shrink this. */
+  accountTimeoutMs = 120_000
   onQuit: () => void = () => {}
 
   /** Every request is scoped to the focused account unless told otherwise. */
@@ -279,7 +281,7 @@ export class Controller {
 
   async refreshAccounts() {
     try {
-      const res = await this.bridge.request("accounts", {})
+      const res = await this.bridge.request("accounts", {}, this.accountTimeoutMs)
       this.setAccounts(res.accounts)
     } catch {
       // Badges are best-effort; events keep them current.
@@ -372,7 +374,7 @@ export class Controller {
       return notice
     }
     try {
-      const res = await this.bridge.request("account_rename", { account_id: accountId, label: clean }, 30_000)
+      const res = await this.bridge.request("account_rename", { account_id: accountId, label: clean }, this.accountTimeoutMs)
       this.setAccounts(res.accounts, res.active_account_id)
       const notice = this.accountNotice("ok", `✓ Renamed "${before}" to "${clean}"`)
       this.openAccountsOverview(notice, this.s.accounts.findIndex((a) => a.id === accountId))
@@ -387,30 +389,47 @@ export class Controller {
   async removeAccount(accountId: string, purge = false): Promise<AccountNotice> {
     const label = this.accountLabel(accountId)
     const wasFocused = accountId === this.s.activeAccountId
+    this.toast(`Removing "${label}"…`, "info")
     try {
-      const res = await this.bridge.request("account_remove", { account_id: accountId, purge }, 30_000)
-      this.snapshots.delete(accountId)
-      this.store.set((s) => {
-        const composerDrafts = { ...s.composerDrafts }
-        delete composerDrafts[accountId]
-        return {
-          composerDrafts,
-          approvals: s.approvals.filter((a) => (a.account_id ?? s.activeAccountId) !== accountId),
-        }
-      })
-      this.setAccounts(res.accounts, res.active_account_id)
-      const notice = this.accountNotice("ok",
-        `✓ Removed "${label}"${purge ? " and purged its saved login" : " (saved login kept on disk)"}`)
-      if (wasFocused && res.active_account_id && res.active_account_id !== accountId) {
-        await this.switchAccount(res.active_account_id)
-      }
-      if (!this.s.overlay) this.openAccountsOverview(notice)
-      return notice
+      const res = await this.bridge.request("account_remove", { account_id: accountId, purge }, this.accountTimeoutMs)
+      return this.finishRemove(accountId, label, purge, wasFocused, res.accounts, res.active_account_id)
     } catch (e) {
-      const notice = this.accountNotice("error", `✕ ${label}: remove failed — ${errText(e)}`)
+      if (e instanceof BridgeError && e.kind === "timeout") {
+        // The bridge may still have removed it; refresh instead of
+        // reporting failure for an account that is already gone.
+        await this.refreshAccounts()
+        if (!this.s.accounts.some((a) => a.id === accountId)) {
+          return this.finishRemove(accountId, label, purge, wasFocused,
+            this.s.accounts, this.s.accounts[0]?.id)
+        }
+      }
+      const notice = this.accountNotice("error",
+        `✕ ${label}: remove failed — ${errText(e)}. The account was kept; try again, or run \`muse-cli doctor\` if it persists.`)
       this.openAccountsOverview(notice, this.s.accounts.findIndex((a) => a.id === accountId))
       return notice
     }
+  }
+
+  private async finishRemove(accountId: string, label: string, purge: boolean, wasFocused: boolean,
+                             accounts: Account[], activeId?: string): Promise<AccountNotice> {
+    this.snapshots.delete(accountId)
+    this.store.set((s) => {
+      const composerDrafts = { ...s.composerDrafts }
+      delete composerDrafts[accountId]
+      return {
+        composerDrafts,
+        approvals: s.approvals.filter((a) => (a.account_id ?? s.activeAccountId) !== accountId),
+      }
+    })
+    this.setAccounts(accounts, activeId)
+    const notice = this.accountNotice("ok",
+      `✓ Removed "${label}"${purge ? " and purged its saved login" : " (saved login kept on disk)"}`)
+    const next = activeId && activeId !== accountId ? activeId : this.s.accounts[0]?.id
+    if (wasFocused && next && next !== accountId) {
+      await this.switchAccount(next)
+    }
+    if (!this.s.overlay) this.openAccountsOverview(notice)
+    return notice
   }
 
   private snapshot(): Partial<State> {
@@ -429,7 +448,7 @@ export class Controller {
   /** Focus another account. Every account stays connected in the background.
    *  `force` re-runs connect + reopen + refresh for the already-focused
    *  account (after a fresh login its transcript/state may be stale). */
-  async switchAccount(accountId: string, opts: { force?: boolean } = {}) {
+  async switchAccount(accountId: string, opts: { force?: boolean; skipConnect?: boolean } = {}) {
     if (accountId === this.s.activeAccountId && this.s.phase === "ready" && !opts.force) return
     const gen = ++this.generation
     this.snapshots.set(this.s.activeAccountId, this.snapshot())
@@ -450,7 +469,12 @@ export class Controller {
       accounts: this.s.accounts.map((a) => ({ ...a, active: a.id === accountId })),
       activeAccountId: accountId, overlay: null, sidebarPeek: false,
       focus: (saved?.view ?? "chat") === "chat" ? "composer" : "list",
+      ...(opts.skipConnect ? { phase: "ready" as const, connection: "auth_needed" as const } : {}),
     })
+    // A fresh account has nothing to connect to yet; waiting for connect
+    // (which queues behind other accounts' gateway work) is what made
+    // adding an account take minutes to show the sign-in picker.
+    if (opts.skipConnect) return
     try {
       const res = await this.bridge.request("connect", { account_id: accountId }, 90_000)
       if (gen !== this.generation) return
@@ -477,29 +501,71 @@ export class Controller {
   }
 
   async addAccount(label: string) {
+    const clean = label.trim()
+    if (!clean) return
+    // Show the account immediately; the bridge round-trip can queue
+    // behind other accounts and used to leave the sidebar unchanged
+    // for minutes, then toast a 30 s timeout for an account that
+    // had actually been created.
+    const pendingId = `adding:${Date.now()}`
+    this.store.set((s) => ({
+      accounts: [...s.accounts, {
+        id: pendingId, label: clean, status: "unknown" as const,
+        connection: "connecting" as const, has_cookies: false,
+        unread: 0, approvals: 0, thinking: false, active: false,
+      }],
+    }))
+    this.toast(`Adding account "${clean}"…`, "info")
+    const dropPending = () => this.store.set((s) => ({
+      accounts: s.accounts.filter((a) => a.id !== pendingId),
+    }))
     try {
-      const res = await this.bridge.request("account_add", { label }, 30_000)
+      const res = await this.bridge.request("account_add", { label: clean }, this.accountTimeoutMs)
       this.setAccounts(res.accounts)
+      dropPending()
       this.toast(`Added account "${res.account.label}"`, "success")
-      await this.switchAccount(res.account.id)
-      this.askLogin(res.account.id)
+      await this.switchAccount(res.account.id, { skipConnect: true })
+      void this.askLogin(res.account.id)
     } catch (e) {
-      this.toast(errText(e), "error")
+      if (e instanceof BridgeError && e.kind === "timeout") {
+        await this.refreshAccounts()
+        dropPending()
+        const created = this.s.accounts.find((a) => a.label === clean && !a.id.startsWith("adding:"))
+        if (created) {
+          this.toast(`Added account "${created.label}"`, "success")
+          await this.switchAccount(created.id, { skipConnect: created.has_cookies === false })
+          if (created.has_cookies === false) void this.askLogin(created.id)
+          return
+        }
+        this.toast(`"${clean}" is still being added — it will appear in Accounts shortly.`, "info")
+        setTimeout(() => void this.refreshAccounts(), 10_000)
+        return
+      }
+      dropPending()
+      this.toast(`Could not add "${clean}": ${errText(e)}`, "error")
     }
   }
 
   async login(accountId = this.s.activeAccountId, choice?: { browser?: string; profile?: string }) {
     if (this.s.loginBusy) return
-    if (accountId !== this.s.activeAccountId) await this.switchAccount(accountId)
     const dedicated = choice?.browser === "dedicated"
+    // Feedback first, before any switching: choosing "Open browser to
+    // sign in" used to wait for a full account switch + connect before
+    // the bridge was even asked to open the browser, which read as
+    // "login doesn't open a browser".
     this.store.set({
-      loginBusy: true,
+      loginBusy: true, overlay: null,
       phaseDetail: dedicated
-        ? "Waiting for you to sign in at muse.ai in the browser window that just opened…"
+        ? "Opening Chrome to sign in at muse.ai…"
         : "Reading your muse.ai login from the browser…",
     })
-    if (dedicated) this.toast("Sign in at muse.ai in the browser window; this account connects itself when you're done.", "info")
+    this.toast(dedicated
+      ? `Opening Chrome for ${this.accountLabel(accountId)} — sign in at muse.ai there and this account connects itself.`
+      : `Reading the muse.ai login for ${this.accountLabel(accountId)}…`, "info")
     try {
+      if (accountId !== this.s.activeAccountId) {
+        await this.switchAccount(accountId, { skipConnect: true })
+      }
       const res = await this.bridge.request("login", {
         account_id: accountId,
         ...(choice?.browser ? { browser: choice.browser } : {}),
@@ -513,52 +579,41 @@ export class Controller {
         else await this.switchAccount(accountId, { force: true })
         void this.refreshUsage()
       } else {
-        const last = res.log.trim().split("\n").filter(Boolean).slice(0, 3).join(" ")
-        this.store.set({ loginBusy: false, phaseDetail: last || "Could not read a muse.ai login." })
-        this.toast("Sign-in failed. Log in at muse.ai in your browser, then try again.", "error")
+        const lines = res.log.trim().split("\n").filter(Boolean)
+        const detail = lines.slice(-3).join(" ") || "Could not read a muse.ai login."
+        this.store.set({ loginBusy: false, phaseDetail: detail })
+        this.toast(`Sign-in failed for ${this.accountLabel(accountId)}: ${detail}`, "error")
+        // Back to the connect prompt so retrying is one keypress away.
+        if (this.s.phase === "ready") void this.askLogin(accountId)
       }
     } catch (e) {
       this.store.set({ loginBusy: false, phaseDetail: errText(e) })
+      this.toast(`Sign-in failed for ${this.accountLabel(accountId)}: ${errText(e)}`, "error")
+      if (this.s.phase === "ready") void this.askLogin(accountId)
     }
   }
 
-  /** Prompt to (re)connect an account. A brand-new account has no cookies
-   *  yet, so it is "Connect", not "expired"; and the login must come from
-   *  the browser profile holding THIS account, so offer a profile picker
-   *  instead of always reading the newest browser login. */
-  async askLogin(accountId = this.s.activeAccountId) {
+  /** Prompt to (re)connect an account. One action only: open a fresh
+   *  Chrome window with this account's own profile and sign in there.
+   *  No browser-profile scanning/picking — that was slow, could hang,
+   *  and could export another account's login. A brand-new account has
+   *  no cookies yet, so it is "Connect", not "expired". */
+  askLogin(accountId = this.s.activeAccountId) {
+    const row = this.s.accounts.find((a) => a.id === accountId)
+    const label = this.accountLabel(accountId)
+    const fresh = row?.has_cookies === false
+    const title = fresh ? `Connect ${label}` : `${label}: muse.ai login expired`
     const overlay = this.s.overlay
-    if (this.loginAskFor === accountId) return
-    if (overlay?.kind === "login_profiles" && overlay.accountId === accountId) return
-    this.loginAskFor = accountId
-    try {
-      const row = this.s.accounts.find((a) => a.id === accountId)
-      const label = this.accountLabel(accountId)
-      const fresh = row?.has_cookies === false
-      const title = fresh ? `Connect ${label}` : `${label}: muse.ai login expired`
-      const body = fresh
-        ? "This account isn't connected yet. Open its own browser window and sign in at muse.ai there — it connects itself when you're done. Or pick a browser profile that already holds this account:"
-        : "Sign in again in this account's own browser window, or pick the browser profile that holds this account:"
-      let profiles: LoginProfile[] = []
-      try {
-        const res = await this.bridge.request("login_profiles", { account_id: accountId }, 30_000)
-        profiles = Array.isArray(res.profiles) ? res.profiles : []
-      } catch {
-        profiles = []
-      }
-      // Don't stomp an overlay the user opened while we were fetching.
-      const now = this.s.overlay
-      if (now && now.kind !== "login_profiles" && now.kind !== "confirm" && now.kind !== "accounts") return
-      // Always the picker: its first row opens a dedicated browser window
-      // for this account (no pre-existing profile needed), then any
-      // browser profiles already holding a login, then Auto.
-      this.setOverlay({
-        kind: "login_profiles", title, body, accountId, profiles,
-        pick: (choice) => void this.login(accountId, choice ?? undefined),
-      })
-    } finally {
-      if (this.loginAskFor === accountId) this.loginAskFor = null
-    }
+    if (overlay?.kind === "confirm" && overlay.title === title) return
+    this.setOverlay({
+      kind: "confirm",
+      title,
+      body: fresh
+        ? "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account connects itself when you're done."
+        : "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account reconnects itself when you're done.",
+      confirm: "Open Chrome to sign in",
+      run: () => void this.login(accountId, { browser: "dedicated" }),
+    })
   }
 
   async refreshSessions() {

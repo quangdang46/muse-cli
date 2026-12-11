@@ -38,16 +38,64 @@ class RegistryTest(unittest.TestCase):
             self.assertEqual([r["id"] for r in rows],
                              ["default", "work-account", "work-account-2"])
 
-    def test_remove_refuses_default_and_purges_others(self):
+    def test_remove_active_account_moves_active_and_purges(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(accounts.AccountError):
-                accounts.remove_account(tmp, "default", purge=True)
             work = accounts.add_account(tmp, "work")
             accounts.set_active(tmp, "work")
             accounts.remove_account(tmp, "work", purge=True)
             rows, active = accounts.list_accounts(tmp)
             self.assertEqual([r["id"] for r in rows], ["default"])
             self.assertEqual(active, "default")
+            self.assertFalse(os.path.exists(accounts.account_dir(tmp, work)))
+
+    def test_remove_default_when_other_accounts_remain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "work")
+            for name in ("config.json", "cookies.txt", "tokens.json",
+                         "chat.json", "chat_history"):
+                with open(os.path.join(tmp, name), "w") as fh:
+                    fh.write("legacy")
+            os.makedirs(os.path.join(tmp, "browser-profile"))
+            with open(os.path.join(tmp, "browser-profile", "lock"), "w") as fh:
+                fh.write("x")
+            with open(os.path.join(accounts.account_dir(tmp, work),
+                                   "cookies.txt"), "w") as fh:
+                fh.write("work-login")
+            accounts.remove_account(tmp, "default", purge=True)
+            rows, active = accounts.list_accounts(tmp)
+            self.assertEqual([r["id"] for r in rows], ["work"])
+            self.assertEqual(active, "work")
+            for name in ("config.json", "cookies.txt", "tokens.json",
+                         "chat.json", "chat_history", "browser-profile"):
+                self.assertFalse(os.path.exists(os.path.join(tmp, name)), name)
+            # Registry and the other account survive the default purge.
+            self.assertTrue(os.path.isfile(
+                os.path.join(tmp, "accounts.json")))
+            self.assertTrue(os.path.isfile(os.path.join(
+                accounts.account_dir(tmp, work), "cookies.txt")))
+
+    def test_remove_last_account_refused_with_remedy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(accounts.AccountError,
+                                        "last account.*accounts add"):
+                accounts.remove_account(tmp, "default", purge=True)
+
+    def test_remove_purge_readonly_profile_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "work")
+            profile = os.path.join(accounts.account_dir(tmp, work),
+                                   "browser-profile")
+            os.makedirs(profile)
+            locked = os.path.join(profile, "SingletonLock")
+            with open(locked, "w") as fh:
+                fh.write("x")
+            os.chmod(locked, 0o400)
+            os.chmod(profile, 0o500)
+            try:
+                accounts.remove_account(tmp, "work", purge=True)
+            finally:
+                if os.path.exists(profile):
+                    os.chmod(profile, 0o700)
             self.assertFalse(os.path.exists(accounts.account_dir(tmp, work)))
 
     def test_unknown_account_names_known_ones(self):
@@ -470,6 +518,76 @@ class SupervisorTest(unittest.TestCase):
         finally:
             sup.close()
 
+    def test_slow_request_does_not_block_add_remove_or_ping(self):
+        # Regression: serve() used to dispatch serially, so a minutes-long
+        # login/usage queued account_add behind it ("account_add took
+        # longer than 30 s", account appearing ~2 minutes later).
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            entered = threading.Event()
+            slow = make_backend("default", FakeGW("vm-default"))
+
+            def slow_usage(_p):
+                entered.set()
+                time.sleep(0.8)
+                return {"account_id": "default", "usage": None, "error": None}
+            slow.m_account_usage = slow_usage
+            backends = [slow, make_backend("work", FakeGW("vm-work"))]
+            for b in backends:
+                b.cfg["config_dir"] = tmp
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(lambda n, d: None, backends=backends,
+                                        active_id="default")
+                try:
+                    t = threading.Thread(target=sup.dispatch, args=(
+                        "account_usage", {"account_id": "default"}))
+                    t.start()
+                    self.assertTrue(entered.wait(2))
+                    start = time.monotonic()
+                    self.assertEqual(sup.dispatch("ping", {}), {"pong": True})
+                    self.assertEqual(
+                        [r["id"] for r in sup.dispatch("accounts", {})["accounts"]],
+                        ["default", "work"])
+                    added = sup.dispatch("account_add", {"label": "Trading"})
+                    self.assertEqual(added["account"]["id"], "trading")
+                    removed = sup.dispatch("account_remove",
+                                           {"account_id": "work"})
+                    self.assertEqual([r["id"] for r in removed["accounts"]],
+                                     ["default", "trading"])
+                    self.assertLess(time.monotonic() - start, 0.5)
+                    t.join(2)
+                    self.assertFalse(t.is_alive())
+                finally:
+                    sup.close()
+
+    def test_after_events_stay_with_their_account(self):
+        backends = [make_backend("personal", FakeGW("vm-personal")),
+                    make_backend("work", FakeGW("vm-work"))]
+        for b in backends:
+            def status(_p, b=b):
+                time.sleep(0.05 if b.account_id == "personal" else 0.01)
+                b.later("thinking", {"session_id": b.account_id})
+                return {"vm_id": b.account_id}
+            b.m_status = status
+        sup = bridge.Supervisor(lambda n, d: None, backends=backends,
+                                active_id="personal")
+        try:
+            results = {}
+            threads = [threading.Thread(
+                target=lambda aid=aid: results.__setitem__(
+                    aid, sup.dispatch_with_after("status", {"account_id": aid})))
+                for aid in ("personal", "work")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(2)
+            for aid in ("personal", "work"):
+                _result, after = results[aid]
+                self.assertEqual(after, [("thinking", {
+                    "session_id": aid, "account_id": aid})])
+        finally:
+            sup.close()
+
     def test_demo_has_three_accounts_and_work_approval(self):
         with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "20"}):
             sup = bridge.make_backend(True, lambda n, d: None)
@@ -588,8 +706,6 @@ class HealthAndOverviewTest(unittest.TestCase):
                                        {"account_id": "work", "label": "Work Muse"})
                     labels = {r["id"]: r["label"] for r in res["accounts"]}
                     self.assertEqual(labels["work"], "Work Muse")
-                    with self.assertRaisesRegex(bridge.BadRequest, "default"):
-                        sup.dispatch("account_remove", {"account_id": "default"})
                     work_dir = os.path.join(tmp, "accounts", "work")
                     res = sup.dispatch("account_remove",
                                        {"account_id": "work", "purge": True})
@@ -597,10 +713,20 @@ class HealthAndOverviewTest(unittest.TestCase):
                     self.assertEqual([r["id"] for r in res["accounts"]],
                                      ["default", "research"])
                     self.assertFalse(os.path.exists(work_dir))
+                    # The default account is removable too, as long as
+                    # another account remains (matching the CLI).
+                    res = sup.dispatch("account_remove",
+                                       {"account_id": "default"})
+                    self.assertEqual(res["active_account_id"], "research")
+                    self.assertEqual([r["id"] for r in res["accounts"]],
+                                     ["research"])
+                    with self.assertRaisesRegex(bridge.BadRequest,
+                                                "last account"):
+                        sup.dispatch("account_remove",
+                                     {"account_id": "research"})
                     rows, active = accounts.list_accounts(tmp)
-                    self.assertEqual([r["id"] for r in rows],
-                                     ["default", "research"])
-                    self.assertEqual(active, "default")
+                    self.assertEqual([r["id"] for r in rows], ["research"])
+                    self.assertEqual(active, "research")
                     row = res["accounts"][0]
                     for key in ("identity_name", "last_used_at",
                                 "last_checked_at", "has_cookies",

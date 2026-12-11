@@ -258,6 +258,7 @@ muse-cli doctor                                   # diagnose accounts/logins/bro
 muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
 muse-cli accounts import --label work < cookies.json  # import one account's cookies JSON from stdin
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
+muse-cli accounts remove work --purge             # remove any account (even default, if others remain); --purge deletes its files
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
 muse-cli history --thread <session-id> --limit 5  # one side chat
@@ -335,7 +336,7 @@ dependencies, which takes a few seconds once per release.
   badge and toast without stealing focus, approvals from all accounts collect
   in one picker labelled by account, and one account's expired login never
   blocks the others. Add accounts with **+ Add** in the list: the first
-  choice opens a browser window on that account's own dedicated profile
+  choice opens a fresh Chrome window on that account's own dedicated profile
   (kept under its account dir and reused next time) and connects itself once
   you finish signing in at muse.ai there — no pre-made browser profile
   needed, and another account's login can never be picked by mistake. Or

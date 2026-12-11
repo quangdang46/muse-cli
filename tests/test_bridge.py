@@ -291,6 +291,58 @@ class FramingTest(unittest.TestCase):
         self.assertEqual(bridge.to_message(e)["reply_to"], "assistant-msg-3")
 
 
+class ServeConcurrencyTest(unittest.TestCase):
+    def test_slow_request_does_not_block_ping_or_shutdown(self):
+        # A dedicated-browser login can wait ten minutes; ping/shutdown and
+        # every other request must not queue behind it in serve().
+        entered = threading.Event()
+
+        class Stub:
+            clock = time.monotonic
+            emit = staticmethod(lambda name, data: None)
+
+            def next_wake(self):
+                return time.monotonic() + 1
+
+            def tick(self):
+                pass
+
+            def close(self):
+                pass
+
+            def error_of(self, e):
+                return {"kind": "internal", "message": str(e)}
+
+            def dispatch_with_after(self, method, params):
+                if method == "login":
+                    entered.set()
+                    time.sleep(5)
+                    return {"ok": True}, []
+                return {"pong": True} if method == "ping" else {}, []
+
+        read_fd, write_fd = os.pipe()
+        buf = io.StringIO()
+        serve_thread = threading.Thread(
+            target=bridge.serve,
+            args=(Stub(), read_fd, bridge.Writer(buf)),
+            kwargs={"grace": 0.2}, daemon=True)
+        serve_thread.start()
+        try:
+            os.write(write_fd, b'{"id": 1, "method": "login", "params": {}}\n')
+            self.assertTrue(entered.wait(2))
+            start = time.monotonic()
+            os.write(write_fd, b'{"id": 2, "method": "ping", "params": {}}\n')
+            os.write(write_fd, b'{"id": 3, "method": "shutdown", "params": {}}\n')
+            serve_thread.join(3)
+            self.assertFalse(serve_thread.is_alive())
+            self.assertLess(time.monotonic() - start, 2)
+            out = [json.loads(x) for x in buf.getvalue().splitlines()]
+            self.assertEqual([o["id"] for o in out], [2, 3])
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+
+
 class ErrorKindTest(unittest.TestCase):
     def test_problem_detail_uses_server_reason(self):
         problem = {"type": "emailMailboxNotFound", "title": "Email Mailbox Not Found",
