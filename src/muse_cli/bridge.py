@@ -20,7 +20,8 @@ from . import (__version__, accounts as account_store, audio, browsers,
                build_stamp, cli, extras, media, usage as usage_store)
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
-from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
+from .gateway import (AuthError, GatewayError, TransientError, fetch_voyager_token,
+                      is_transient, load_cookies)
 from .voice_call import VoiceCall, VoiceCallError, VoiceGateway, cosmos_call
 
 
@@ -42,6 +43,9 @@ POLL_LIMIT = 20    # events per poll; more than a reply burst ever adds
 IDENTITY_TTL = 300  # seconds a fetched identity stays fresh for `connect`
 HISTORY_CACHE_MAX = 1000  # events kept per chat for instant account switches
 FAILS_OFFLINE = 3  # poll failures in a row before going offline
+SEND_RETRIES = 2   # reconnect+retry attempts after a transient send failure
+SEND_BACKOFF = (0.5, 1.5)  # seconds between send attempts
+KEEPALIVE_IDLE = 45  # reconnect proactively after this long with no traffic
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
@@ -725,6 +729,8 @@ class Backend:
         self._cache_lock = threading.Lock()
         self._identity = None
         self._identity_at = 0
+        self.sleep = time.sleep      # injectable for tests
+        self.last_activity = 0       # clock() of last successful gateway call
         self._history_cache = {}   # session_id -> {"events", "chat", "at"}
 
     # -- state the plain chat shares (overridden by the demo) ---------------
@@ -764,6 +770,8 @@ class Backend:
             self.emit("connection", {"state": state, "detail": detail})
 
     def gw(self):
+        if self._gw is not None and getattr(self._gw, "dead", False):
+            self.drop_gw()   # wire died under us; dial a fresh session
         if self._gw is None:
             self.set_state("connecting")
             try:
@@ -777,10 +785,12 @@ class Backend:
                 # A refused dial / network failure is not a sign-out
                 # (connector account-health): unknown, retry later.
                 self.note_health("signed_out" if _auth_refused(e) else "unknown")
-                self.set_state("offline", str(e))
+                self.set_state("offline", "Mất kết nối tới Muse, đang thử lại…"
+                               if is_transient(e) else str(e))
                 raise
             self.failures, self.backoff, self.reconnect_at = 0, 0, None
             now = self.clock()
+            self.last_activity = now
             self.next_poll, self.next_unread = now, now + self.unread_poll
             self.next_approvals = now + (8 if self.background else 2)
             self.approval_failures = 0
@@ -831,6 +841,14 @@ class Backend:
         if _auth_refused(err):
             self.auth_lost(err)
             return
+        if is_transient(err):
+            # Dead wire: drop it and let tick() redial with backoff.
+            # State event only — no toast per poll failure.
+            self.drop_gw()
+            self.backoff = min(BACKOFF_MAX, self.backoff * 2 or 2)
+            self.reconnect_at = self.clock() + self.backoff
+            self.set_state("offline", "Mất kết nối tới Muse, đang thử lại…")
+            return
         self.failures += 1
         if self.failures < FAILS_OFFLINE:
             return
@@ -867,6 +885,15 @@ class Backend:
     def tick(self):
         self.expire_approvals()
         now = self.clock()
+        if (self._gw is not None and self.reconnect_at is None
+                and self.last_activity
+                and now - self.last_activity > KEEPALIVE_IDLE
+                and not self.tracker.sending):
+            # Idle sockets die silently server-side; redial before the
+            # next send discovers it as a WS_RECV timeout. Polls normally
+            # keep last_activity fresh, so this only fires when they stall.
+            self.drop_gw()
+            self.reconnect_at = now
         if self.reconnect_at is not None:
             if now >= self.reconnect_at:
                 self.reconnect()
@@ -901,6 +928,7 @@ class Backend:
         finally:
             self.next_poll = self.clock() + (self.send_poll if t.sending else self.interval("idle_poll"))
         self.failures = 0
+        self.last_activity = self.clock()
         self.cache_history(t.session_id, events)
         t.update(events, self.clock())
 
@@ -997,6 +1025,7 @@ class Backend:
             self.failed(e)
             return
         self.failures = 0
+        self.last_activity = self.clock()
         if isinstance(d, dict):
             for key in ("total", "unread", "count", "unread_count"):
                 if isinstance(d.get(key), (int, float)):
@@ -1064,6 +1093,13 @@ class Backend:
         if isinstance(e, AuthError):
             self.auth_lost(e)
             return {"kind": "auth", "message": str(e)}
+        if isinstance(e, TimeoutError) and not isinstance(e, TransientError):
+            return {"kind": "timeout", "message": str(e)}
+        if is_transient(e):
+            self.failed(e)
+            return {"kind": "connection",
+                    "message": str(e) if isinstance(e, TransientError)
+                    else "Mất kết nối tới Muse, đang thử lại…"}
         if isinstance(e, GatewayError):
             if _auth_refused(e):
                 self.auth_lost(e)
@@ -1076,8 +1112,6 @@ class Backend:
             if code:
                 out["code"] = code
             return out
-        if isinstance(e, TimeoutError):
-            return {"kind": "timeout", "message": str(e)}
         # Most likely a dropped connection: reconnect so the next try works.
         if self._gw is not None:
             self.drop_gw()
@@ -1364,39 +1398,97 @@ class Backend:
         self.tracker.prime(events, newest=before is None)
         return {"messages": to_messages(events)}
 
+    def _sent_already(self, sid, text, baseline):
+        """True when history already holds this user message past baseline.
+
+        chat.stream has no idempotency key, so after an ambiguous send
+        failure this is the duplicate guard: only resend when the echo
+        is provably absent. Raises transient when history itself is
+        unreachable — then the caller must not resend blind.
+        """
+        for ev in self.history_events(sid, 20):
+            if (ev.get("seq") or 0) <= baseline:
+                continue
+            if ev.get("event_name") != "message.user":
+                continue
+            m = to_message(ev)
+            if m and m["text"] == text.strip():
+                return True
+        return False
+
     def m_send(self, p):
         text = _str(p, "text")
         reply_to = _str(p, "in_reply_to", required=False)
-        if not self.tracker.active:
-            # Sending to an account whose chat was never opened (a background
-            # account, or one still connecting) opens its last chat first;
-            # gw() inside m_open connects on demand.
-            st = self.load_state()
-            try:
-                self.m_open({"session_id": st.get("session_id"),
-                             "title": st.get("title")})
-            except GatewayError as e:
-                if not (st.get("session_id") and is_not_found(e)):
-                    raise
-                self.m_open({"session_id": None, "title": "main chat"})
-        sid = self.need_chat()
-        gw = self.gw()
-        try:
-            evs = self.history_events(sid, 1)
-            baseline = max([e.get("seq") or 0 for e in evs] or [self.tracker.max_seq()])
-        except (GatewayError, TimeoutError):
-            baseline = self.tracker.max_seq()
         body = {"items": [{"type": "text", "text": text}],
                 "node_id": self.config()["node_id"], "capabilities": {}}
-        if sid:
-            body["session_id"] = sid
         if reply_to:
             body["in_reply_to"] = reply_to
-        gw._open("chat.stream", body=body)
+        baseline = None
+        for attempt in range(SEND_RETRIES + 1):
+            frame_sent = False
+            try:
+                if not self.tracker.active:
+                    # Sending to a never-opened account opens its last
+                    # chat first; gw() inside m_open connects on demand.
+                    st = self.load_state()
+                    try:
+                        self.m_open({"session_id": st.get("session_id"),
+                                     "title": st.get("title")})
+                    except GatewayError as e:
+                        if is_transient(e) or not (
+                                st.get("session_id") and is_not_found(e)):
+                            raise
+                        self.m_open({"session_id": None, "title": "main chat"})
+                sid = self.need_chat()
+                if sid:
+                    body["session_id"] = sid
+                gw = self.gw()
+                if baseline is None:
+                    try:
+                        evs = self.history_events(sid, 1)
+                        baseline = max([e.get("seq") or 0 for e in evs]
+                                       or [self.tracker.max_seq()])
+                    except (GatewayError, TimeoutError) as e:
+                        if is_transient(e):
+                            raise
+                        baseline = self.tracker.max_seq()
+                frame_sent = True   # from here the frame may have landed
+                gw._open("chat.stream", body=body)
+            except Exception as e:
+                if _auth_refused(e) or not is_transient(e):
+                    raise
+                # Transient: drop the dead wire and redial. A failure
+                # before the frame is safe to retry outright; one during
+                # _open is ambiguous, so check history for the echo
+                # before even thinking about resending.
+                self.drop_gw()
+                if frame_sent:
+                    try:
+                        self.gw()
+                        if self._sent_already(sid, text, baseline):
+                            break   # it landed; do not send a duplicate
+                    except Exception as check_err:
+                        if _auth_refused(check_err):
+                            raise check_err
+                        raise TransientError(
+                            "Có thể tin nhắn đã gửi — kiểm tra transcript "
+                            "trước khi gửi lại.") from None
+                if attempt >= SEND_RETRIES:
+                    raise TransientError(
+                        "Không gửi được sau 2 lần thử — kiểm tra mạng "
+                        "rồi bấm gửi lại.") from None
+                self.emit("log", {"level": "warn",
+                                  "text": "Mất kết nối, đang thử lại…"})
+                self.sleep(SEND_BACKOFF[min(attempt, len(SEND_BACKOFF) - 1)])
+                continue
+            break
         now = self.clock()
+        self.last_activity = now
+        self.failures, self.backoff, self.reconnect_at = 0, 0, None
         self.tracker.start_send(baseline, now)
         self.next_poll = now + self.send_poll
-        self.later("thinking", {"session_id": sid, "since_ms": int(time.time() * 1000)})
+        self.later("thinking", {"session_id": sid,
+                                "since_ms": int(time.time() * 1000)})
         return {"sent": True, "baseline": baseline}
 
     def m_new_chat(self, p):

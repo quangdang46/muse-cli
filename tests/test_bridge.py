@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from muse_cli import bridge, demo, dictation, extras, gateway, media
-from muse_cli.gateway import AuthError, GatewayError
+from muse_cli.gateway import AuthError, GatewayError, TransientError, is_transient
 
 NOT_FOUND = '{"ok":false,"error":{"code":"not_found","message":"session not found"}}'
 
@@ -660,7 +660,7 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(unread, [{"unread_count": 2}])
 
     def test_three_failures_go_offline_then_reconnect(self):
-        self.gw.fail = GatewayError(502, "bad gateway")
+        self.gw.fail = GatewayError(500, "boom")
         self.advance(8)
         self.advance(8)
         self.assertNotIn("connection", names(self.events))
@@ -1681,6 +1681,135 @@ class ApprovalTest(unittest.TestCase):
         b, gw, clock, events = make()
         with self.assertRaises(bridge.BadRequest):
             b.m_approval_decide({"id": "a1", "decision": ""})
+
+
+class SendRetryTest(unittest.TestCase):
+    """Transient WS death on send: reconnect + retry, never duplicate."""
+
+    def backend(self, gateways):
+        events, clock = [], Clock()
+        queue = list(gateways)
+        b = bridge.Backend(lambda n, d: events.append((n, d)), clock=clock,
+                           connect=lambda cfg: queue.pop(0),
+                           cfg={"node_id": "n1", "cookies_file": "x"})
+        st = {"session_id": None, "title": "main chat"}
+        b.load_state = lambda: dict(st)
+        b.save_state = lambda s: st.update(s)
+        b.sleep = lambda _s: None
+        return b, events
+
+    def test_recv_timeout_reconnects_and_retries(self):
+        gw1, gw2 = FakeGW(), FakeGW()
+        gw1.events = [ev(1)]
+        gw2.events = [ev(1)]
+        b, events = self.backend([gw1, gw2])
+        b.dispatch("open", {"session_id": None})
+        gw1.fail = TransientError()   # WS_RECV died reading the baseline
+        out = b.dispatch("send", {"text": "hi"})
+        self.assertTrue(out["sent"])
+        self.assertEqual([m for m, _ in gw2.opened], ["chat.stream"])
+        self.assertIn("Mất kết nối, đang thử lại…",
+                      [d.get("text") for n, d in events if n == "log"])
+
+    def test_ambiguous_send_with_echo_is_not_resent(self):
+        gw1, gw2 = FakeGW(), FakeGW()
+        gw1.events = [ev(1)]
+        # The frame landed before the wire died: echo is in history.
+        gw2.events = [ev(1), ev(2, role="user", status=None, text="hi")]
+        def boom(method, path_params=None, body=None, query=None):
+            gw1.opened.append((method, body))
+            raise TransientError()
+        gw1._open = boom
+        b, _ = self.backend([gw1, gw2])
+        b.dispatch("open", {"session_id": None})
+        out = b.dispatch("send", {"text": "hi"})
+        self.assertTrue(out["sent"])
+        self.assertEqual(gw2.opened, [])   # no duplicate
+
+    def test_ambiguous_send_without_echo_resends_once(self):
+        gw1, gw2 = FakeGW(), FakeGW()
+        gw1.events = gw2.events = [ev(1)]
+        def boom(method, path_params=None, body=None, query=None):
+            raise TransientError()
+        gw1._open = boom
+        b, _ = self.backend([gw1, gw2])
+        b.dispatch("open", {"session_id": None})
+        self.assertTrue(b.dispatch("send", {"text": "hi"})["sent"])
+        self.assertEqual([m for m, _ in gw2.opened], ["chat.stream"])
+
+    def test_ambiguous_send_unverifiable_asks_user(self):
+        gw1, gw2 = FakeGW(), FakeGW()
+        gw1.events = [ev(1)]
+        gw2.fail = TransientError()
+        gw1._open = lambda *a, **k: (_ for _ in ()).throw(TransientError())
+        b, _ = self.backend([gw1, gw2])
+        b.dispatch("open", {"session_id": None})
+        with self.assertRaises(TransientError) as cm:
+            b.dispatch("send", {"text": "hi"})
+        self.assertIn("kiểm tra transcript", str(cm.exception))
+
+    def test_transient_every_time_gives_clean_error(self):
+        gws = [FakeGW() for _ in range(4)]
+        for gw in gws:
+            gw.events = [ev(1)]
+        b, _ = self.backend(gws)
+        b.dispatch("open", {"session_id": None})
+        for gw in gws:
+            gw.fail = TransientError()
+        with self.assertRaises(TransientError) as cm:
+            b.dispatch("send", {"text": "hi"})
+        self.assertIn("Không gửi được sau 2 lần thử", str(cm.exception))
+        self.assertNotIn("CurlError", str(cm.exception))
+
+    def test_auth_error_is_not_retried(self):
+        gw1, gw2 = FakeGW(), FakeGW()
+        gw1.events = [ev(1)]
+        b, _ = self.backend([gw1, gw2])
+        b.dispatch("open", {"session_id": None})
+        gw1.fail = AuthError("expired")
+        with self.assertRaises(AuthError):
+            b.dispatch("send", {"text": "hi"})
+        self.assertEqual(gw2.calls, [])
+
+    def test_poll_transient_drops_and_schedules_reconnect(self):
+        b, gw, clock, events = make()
+        b.dispatch("open", {"session_id": None})
+        gw.fail = TransientError()
+        clock.t += 8
+        b.tick()
+        self.assertIsNone(b._gw)
+        self.assertIsNotNone(b.reconnect_at)
+        conn = [d for n, d in events if n == "connection"]
+        self.assertEqual(conn[-1]["state"], "offline")
+        self.assertNotIn("CurlError", conn[-1]["detail"])
+
+
+class TransientClassificationTest(unittest.TestCase):
+    def test_classification(self):
+        from curl_cffi.requests.exceptions import CurlError
+        self.assertTrue(is_transient(CurlError("recv", 56)))
+        self.assertTrue(is_transient(TimeoutError()))
+        self.assertTrue(is_transient(GatewayError(503, "x")))
+        self.assertFalse(is_transient(AuthError("x")))
+        self.assertFalse(is_transient(GatewayError(403, "x")))
+        self.assertFalse(is_transient(GatewayError(500, "x")))
+
+    def test_read_frame_curl_error_is_clean_transient(self):
+        import threading as th
+        from curl_cffi.requests.exceptions import CurlError
+        gw = gateway.Gateway.__new__(gateway.Gateway)
+        gw._recv_lock = th.Lock()
+        gw._chunks = {}
+        gw.dead = False
+        class WS:
+            def recv(self, timeout=None):
+                raise CurlError("Failed to WS_RECV, curl: (56) Recv failure", 56)
+        gw.ws = WS()
+        with self.assertRaises(TransientError) as cm:
+            gw._read_frame()
+        self.assertTrue(gw.dead)
+        self.assertNotIn("CurlError", str(cm.exception))
+        self.assertNotIn("WS_RECV", str(cm.exception))
 
 
 if __name__ == "__main__":

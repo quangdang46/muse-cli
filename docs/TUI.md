@@ -165,7 +165,9 @@ Bridge to app (response, exactly one per request id):
 ```
 
 Error `kind`: `auth` (no or expired login), `not_found` (deleted chat),
-`gateway`, `timeout`, `bad_request` (unknown method or bad params),
+`gateway`, `timeout`, `connection` (transient wire failure; sends retry
+twice after reconnecting, with a history check so an ambiguous send is
+never duplicated), `bad_request` (unknown method or bad params),
 `internal`. A gateway error whose body carries the server's reason uses its
 message and code (for example `email_not_enabled` or `emailMailboxNotFound`).
 The app treats those Mail codes as an unavailable inbox rather than a failure
