@@ -1,9 +1,10 @@
 import { createCliRenderer } from "@opentui/core"
 import { createRoot } from "@opentui/react"
 import { App } from "./app"
-import { Bridge, spawnPythonBridge, type Transport } from "./bridge"
+import { Bridge, logPath, spawnPythonBridge, type Transport } from "./bridge"
 import { AppContext } from "./context"
 import { Controller } from "./controller"
+import { redirectStderrToLog } from "./stderr-log"
 import { Store } from "./store"
 import { theme } from "./theme"
 
@@ -22,6 +23,9 @@ const store = new Store()
 const ctl = new Controller(bridge, store)
 
 let exitCode = 0
+// Warnings must land in tui.log, not paint over the UI (the launcher
+// inherits stderr). Restored on destroy so post-exit errors stay visible.
+const restoreStderr = redirectStderrToLog(logPath())
 const renderer = await createCliRenderer({
   exitOnCtrlC: false,
   backgroundColor: theme.bg,
@@ -30,10 +34,15 @@ const renderer = await createCliRenderer({
   selectionFg: "#FFFFFF",
   targetFps: 60,
   onDestroy: () => {
+    restoreStderr()
     bridge.close()
     setTimeout(() => process.exit(exitCode), 30)
   },
 })
+// One resize subscription is shared via DimsContext, but overlays and
+// selection handlers legitimately add more; the default cap of 10 is low
+// for a full-screen app and its warning used to paint over the UI.
+renderer.setMaxListeners(64)
 renderer.setTerminalTitle("muse")
 
 const latest = process.env.MUSE_CLI_UPDATE_AVAILABLE
