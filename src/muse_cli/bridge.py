@@ -41,7 +41,7 @@ FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "accounts", "account_check", "account_add", "account_usage", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_usage", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
@@ -516,6 +516,26 @@ class Tracker:
         return False
 
 
+def _auth_refused(err):
+    """Muse refused the account itself (connector account-health rule).
+
+    A gateway 403 can also mean a feature is off for the account
+    (email_not_enabled); only an auth-shaped code counts as a sign-out.
+    """
+    if isinstance(err, AuthError):
+        return True
+    if not isinstance(err, GatewayError):
+        return False
+    if err.status == 401:
+        return True
+    if err.status != 403:
+        return False
+    code, _message = server_reason(err)
+    return code is None or any(word in code.lower() for word in
+                               ("auth", "unauth", "forbidden", "token",
+                                "session", "login"))
+
+
 class Backend:
     """Handles requests and polling with one Gateway, all on one thread."""
 
@@ -552,6 +572,7 @@ class Backend:
         self.voice = None
         self.voice_gateway = VoiceGateway(self._connect_voice)
         self.after = []
+        self._health = None
 
     # -- state the plain chat shares (overridden by the demo) ---------------
     def load_state(self):
@@ -596,9 +617,13 @@ class Backend:
                 self._gw = self.connect_fn(self.config())
             except AuthError as e:
                 self.reconnect_at = None
+                self.note_health("signed_out")
                 self.set_state("auth_needed", str(e))
                 raise
             except Exception as e:
+                # A refused dial / network failure is not a sign-out
+                # (connector account-health): unknown, retry later.
+                self.note_health("signed_out" if _auth_refused(e) else "unknown")
                 self.set_state("offline", str(e))
                 raise
             self.failures, self.backoff, self.reconnect_at = 0, 0, None
@@ -606,6 +631,7 @@ class Backend:
             self.next_poll, self.next_unread = now, now + self.unread_poll
             self.next_approvals = now + (8 if self.background else 2)
             self.approval_failures = 0
+            self.note_health("signed_in", vm_id=self._gw.vm_id)
             self.set_state("online")
         return self._gw
 
@@ -627,15 +653,35 @@ class Backend:
             self.voice = None
         self.drop_gw()
 
+    def note_health(self, status, vm_id=None, identity_name=None):
+        """Persist the health verdict to the registry, once per change."""
+        if self.demo or status == self._health:
+            return
+        config_dir = (self.cfg or {}).get("config_dir")
+        if not config_dir:
+            return
+        self._health = status
+        try:
+            account_store.mark_checked(config_dir, self.account_id,
+                                       status=status, vm_id=vm_id,
+                                       identity_name=identity_name)
+        except Exception:
+            pass   # health bookkeeping never breaks the account itself
+
     def auth_lost(self, err):
         self.drop_gw()
         self.reconnect_at = None
+        self.note_health("signed_out")
         self.set_state("auth_needed", str(err))
 
     def failed(self, err):
+        if _auth_refused(err):
+            self.auth_lost(err)
+            return
         self.failures += 1
         if self.failures < FAILS_OFFLINE:
             return
+        self.note_health("unknown")
         self.drop_gw()
         self.backoff = min(BACKOFF_MAX, self.backoff * 2 or 2)
         self.reconnect_at = self.clock() + self.backoff
@@ -731,7 +777,10 @@ class Backend:
         except AuthError as e:
             self.auth_lost(e)
             return
-        except Exception:
+        except Exception as e:
+            if _auth_refused(e):
+                self.auth_lost(e)
+                return
             # Sentinel may be absent for an account; keep chat online and retry.
             self._approval_backoff()
             return
@@ -802,6 +851,9 @@ class Backend:
             self.auth_lost(e)
             return {"kind": "auth", "message": str(e)}
         if isinstance(e, GatewayError):
+            if _auth_refused(e):
+                self.auth_lost(e)
+                return {"kind": "auth", "message": str(e), "status": e.status}
             kind = "not_found" if is_not_found(e) else "gateway"
             out = {"kind": kind, "message": str(e), "status": e.status}
             code, message = server_reason(e)
@@ -846,8 +898,13 @@ class Backend:
         st = self.load_state()
         try:
             ident = gw.call_json("identity")
-        except (GatewayError, TimeoutError):
+        except (GatewayError, TimeoutError) as e:
             ident = None
+            if _auth_refused(e):
+                self.note_health("signed_out")
+        name = ident.get("name") if isinstance(ident, dict) else None
+        if name:
+            self.note_health("signed_in", vm_id=gw.vm_id, identity_name=name)
         return {"account_id": self.account_id, "account_label": self.account_label,
                 "vm_id": gw.vm_id, "chat": chat_of(st.get("session_id"), st.get("title")),
                 "identity": ident}
@@ -855,30 +912,57 @@ class Backend:
     def m_accounts(self, p):
         return {"accounts": [self.account_row()], "active_account_id": self.account_id}
 
+    def m_account_remove(self, p):
+        raise BadRequest("account_remove is handled by the supervisor")
+
+    def m_account_rename(self, p):
+        raise BadRequest("account_rename is handled by the supervisor")
+
     def account_row(self):
         state = self.state[0] if self.state else "connecting"
         cached = usage_store.cached_usage(self.account_id, cli.CONFIG_DIR)
-        return {"id": self.account_id, "label": self.account_label,
-                "usage_percent": cached.get("percent_used") if cached else None,
-                "status": {"online": "signed_in", "auth_needed": "signed_out"}.get(state, "unknown"),
-                "connection": state,
-                "connection_detail": self.state[1] if self.state else None,
-                "vm_id": self._gw.vm_id if self._gw is not None else None,
-                "unread": self.unread_count,
-                "approvals": len(self.approvals_rows),
-                "thinking": bool(self.tracker.sending),
-                "active": not self.background}
+        row = {"identity_name": None, "last_used_at": None,
+               "last_checked_at": None, "has_cookies": False,
+               "cookie_expires_at": None, "vm_id": None}
+        config_dir = (self.cfg or {}).get("config_dir")
+        if config_dir and not self.demo:
+            try:
+                acct, _ = account_store.get_account(config_dir, self.account_id)
+                row.update(account_store.public_account(
+                    config_dir, acct, self.account_id))
+            except Exception:
+                pass
+        row.update({
+            "id": self.account_id, "label": self.account_label,
+            "usage_percent": cached.get("percent_used") if cached else None,
+            "status": {"online": "signed_in", "auth_needed": "signed_out"}.get(
+                state, row.get("status") or "unknown"),
+            "connection": state,
+            "connection_detail": self.state[1] if self.state else None,
+            "vm_id": self._gw.vm_id if self._gw is not None else row.get("vm_id"),
+            "unread": self.unread_count,
+            "approvals": len(self.approvals_rows),
+            "thinking": bool(self.tracker.sending),
+            "active": not self.background})
+        return row
 
     def m_account_check(self, p):
         try:
             gw = self.gw()
             ident = gw.call_json("identity")
+            name = ident.get("name") if isinstance(ident, dict) else None
+            self._health = None   # a probe always refreshes last_checked_at
+            self.note_health("signed_in", vm_id=gw.vm_id, identity_name=name)
             return {"id": self.account_id, "label": self.account_label,
                     "status": "signed_in", "vm_id": gw.vm_id, "identity": ident,
-                    "error": None}
-        except AuthError as e:
+                    "identity_name": name, "error": None}
+        except Exception as e:
+            refused = _auth_refused(e)
+            self._health = None
+            self.note_health("signed_out" if refused else "unknown")
             return {"id": self.account_id, "label": self.account_label,
-                    "status": "signed_out", "vm_id": None, "identity": None,
+                    "status": "signed_out" if refused else "unknown",
+                    "vm_id": None, "identity": None, "identity_name": None,
                     "error": str(e)}
 
     def m_account_usage(self, p):
@@ -1424,6 +1508,10 @@ class Supervisor:
             return {"accounts": self.account_rows(), "active_account_id": self.active_id}
         if method == "account_add":
             return self._add_account(params)
+        if method == "account_remove":
+            return self._remove_account(params)
+        if method == "account_rename":
+            return self._rename_account(params)
         # One microphone: stop goes to whoever owns the audio session.
         if method in ("dictation_stop", "voice_call_stop") and self.audio_owner:
             params = {**params, "account_id": self.audio_owner}
@@ -1485,6 +1573,69 @@ class Supervisor:
         backend.background = True
         runtime.start()
         return {"account": backend.account_row(), "accounts": self.account_rows(),
+                "active_account_id": self.active_id}
+
+    def _remove_account(self, params):
+        account_id = params.get("account_id")
+        if not isinstance(account_id, str) or not account_id:
+            raise BadRequest("'account_id' must be a non-empty string")
+        purge = params.get("purge", False)
+        if not isinstance(purge, bool):
+            raise BadRequest("'purge' must be a boolean")
+        runtime = self.runtimes.get(account_id)
+        if runtime is None:
+            raise BadRequest(f"unknown account '{account_id}'")
+        if len(self.runtimes) <= 1:
+            raise BadRequest("cannot remove the last account")
+        if not self.demo and account_id == "default":
+            raise BadRequest("the default account holds the legacy login "
+                             "files and cannot be removed; rename it instead")
+        # Stop the runtime before touching the registry/files, and silence
+        # it first so a blocked worker cannot emit for a removed account.
+        runtime.backend.emit = lambda name, data: None
+        runtime.backend.tracker.emit = runtime.backend.emit
+        if self.audio_owner == account_id:
+            self.audio_owner = None
+        del self.runtimes[account_id]
+        runtime.close()
+        if not self.demo:
+            try:
+                account_store.remove_account(cli.CONFIG_DIR, account_id,
+                                             purge=purge)
+            except account_store.AccountError as e:
+                raise BadRequest(str(e)) from None
+            usage_store.clear_usage_cache(account_id)
+        if self.active_id == account_id:
+            # Focus moves to the first remaining account.
+            self._set_focus(next(iter(self.runtimes)))
+            if not self.demo:
+                try:
+                    account_store.set_active(cli.CONFIG_DIR, self.active_id)
+                except account_store.AccountError:
+                    pass
+        return {"accounts": self.account_rows(),
+                "active_account_id": self.active_id}
+
+    def _rename_account(self, params):
+        account_id = params.get("account_id")
+        label = params.get("label")
+        if not isinstance(account_id, str) or not account_id:
+            raise BadRequest("'account_id' must be a non-empty string")
+        if not isinstance(label, str) or not label.strip():
+            raise BadRequest("'label' must be a non-empty string")
+        runtime = self.runtimes.get(account_id)
+        if runtime is None:
+            raise BadRequest(f"unknown account '{account_id}'")
+        label = label.strip()
+        if not self.demo:
+            try:
+                account_store.rename_account(cli.CONFIG_DIR, account_id, label)
+            except account_store.AccountError as e:
+                raise BadRequest(str(e)) from None
+        runtime.backend.account_label = label
+        if runtime.backend.cfg is not None:
+            runtime.backend.cfg["account_label"] = label
+        return {"accounts": self.account_rows(),
                 "active_account_id": self.active_id}
 
     def error_of(self, e):

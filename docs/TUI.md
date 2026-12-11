@@ -269,9 +269,11 @@ because every account's main chat is `session_id: null`.
 | method | params | result |
 | ------ | ------ | ------ |
 | `connect` | `{"account_id"?}` | `{"account_id", "vm_id", "chat": Chat, "identity", "accounts": [Account], "active_account_id"}`; focuses that account, uses its `chat.json` for the last chat. A sign-in failure returns `auth_error` (or `connection_error`) with the account list instead of an error, so other accounts stay usable |
-| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, unread, approvals, thinking |
+| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, identity_name, last_used_at, last_checked_at, has_cookies, cookie_expires_at (epoch seconds, null for session/no cookie), usage_percent (cached, may be null), unread, approvals, thinking |
 | `account_check` | `{"account_id"?}` | sign-in probe for one account |
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
+| `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses the default account and removing the last account. Demo accounts are removed in memory |
+| `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
 | `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
 | `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "expires"}]}`; browser profiles holding a muse.ai login (no cookie values, nothing decrypted), for the sign-in picker. Demo mode returns an empty list |
 | `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
@@ -305,6 +307,11 @@ because every account's main chat is `session_id: null`.
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
 | `ping` | `{}` | `{"pong": true}` |
 | `shutdown` | `{}` | `{}`, then the bridge closes every gateway and exits 0 |
+
+Account health is persisted to the registry connector-style: an auth
+refusal (AuthError or gateway 401/403) marks the account `signed_out`, a
+network/gateway failure marks it `unknown` — never a false sign-out — and
+a successful connect/check marks it `signed_in` with `last_checked_at`.
 
 Every other method accepts `account_id` in params and acts on that account
 (default: the focused one). `approval_decide` must carry the approval's

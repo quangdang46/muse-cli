@@ -9,6 +9,7 @@ instead; it prints those steps when something is missing.
 Then: muse-cli status | muse-cli threads | muse-cli history | muse-cli send "hello" | ...
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -103,9 +104,11 @@ def connect(cfg):
             _note_account(cfg, "signed_in", gw.vm_id)
             return gw
         except TimeoutError:
+            _note_account(cfg, "unknown")
             raise
         except GatewayError as e:
             if e.status in RETRYABLE_UPGRADE_STATUS:
+                _note_account(cfg, "unknown")
                 raise
         except Exception:
             pass
@@ -117,7 +120,18 @@ def connect(cfg):
     except AuthError:
         _note_account(cfg, "signed_out")
         raise
-    gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+    except Exception:
+        # Network/gateway trouble is not a sign-out (connector rule).
+        _note_account(cfg, "unknown")
+        raise
+    try:
+        gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+    except AuthError:
+        _note_account(cfg, "signed_out")
+        raise
+    except Exception:
+        _note_account(cfg, "unknown")
+        raise
     _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token},
                  cfg.get("tokens_file"))
     _note_account(cfg, "signed_in", vm_id)
@@ -126,8 +140,9 @@ def connect(cfg):
 
 def _note_account(cfg, status, vm_id=None):
     if cfg.get("account_id"):
-        account_store.touch(cfg.get("config_dir") or CONFIG_DIR, cfg["account_id"],
-                            status=status, vm_id=vm_id)
+        account_store.mark_checked(cfg.get("config_dir") or CONFIG_DIR,
+                                   cfg["account_id"], status=status,
+                                   vm_id=vm_id)
 
 
 def _token_key(cookies):
@@ -404,7 +419,19 @@ def cmd_auth_export(args):
     choice = _str_arg(args, "browser") or "auto"
     profile = _str_arg(args, "profile")
     jar, source = None, "Chrome"
-    if choice == "dedicated":
+    if choice == "refresh":
+        # Re-export from the account's dedicated profile as it stands now
+        # (session-keeper style); no window, no other profile is read.
+        profile_dir = os.path.join(
+            account_store.account_paths(CONFIG_DIR, acct)["account_dir"],
+            "browser-profile")
+        try:
+            jar, source = browsers.read_dedicated_profile(profile_dir)
+        except browsers.BrowserCookieError as e:
+            print(f"cookie export failed: {e}", file=sys.stderr)
+            print(f"Left {cookies_file} unchanged.", file=sys.stderr)
+            sys.exit(1)
+    elif choice == "dedicated":
         # A browser window on this account's own profile (kept under the
         # account dir, reused next time); the user signs in there and we
         # export once the login lands. Never reads another account's profile.
@@ -477,7 +504,7 @@ def _verify_exported_login(acct, cookies_file):
     if not vm_id:
         print("could not verify the login against muse.ai yet; "
               f"run `muse-cli accounts check {acct['id']}`", file=sys.stderr)
-        account_store.update_account(CONFIG_DIR, acct["id"], status="unknown")
+        account_store.mark_checked(CONFIG_DIR, acct["id"], status="unknown")
         return
     accounts, _active = account_store.list_accounts(CONFIG_DIR)
     for other in accounts:
@@ -544,9 +571,65 @@ def cmd_accounts_login(args):
         account_target=acct["id"], verify=True))
 
 
+def _auth_refused(err):
+    """AuthError, gateway 401, or an auth-shaped gateway 403.
+
+    A feature-off 403 (email_not_enabled) is not a sign-out.
+    """
+    if isinstance(err, AuthError):
+        return True
+    status = getattr(err, "status", None)
+    if status == 401:
+        return True
+    if status != 403:
+        return False
+    payload = getattr(err, "payload", None)
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", "replace")
+    code = None
+    if isinstance(payload, str):
+        try:
+            body = json.loads(payload)
+        except ValueError:
+            body = None
+        err_body = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err_body, dict):
+            code = err_body.get("code")
+    return code is None or any(word in str(code).lower() for word in
+                               ("auth", "unauth", "forbidden", "token",
+                                "session", "login"))
+
+
+EXPIRY_WARN_SECONDS = 7 * 24 * 3600
+
+
+def _expiry_warning(row, now=None):
+    expires = row.get("cookie_expires_at")
+    if not expires:
+        return None
+    now = time.time() if now is None else now
+    if expires <= now:
+        return (f"warning: account '{row['id']}' ({row['label']}) login "
+                "cookie has expired; sign in again with "
+                f"`muse-cli accounts login {row['id']} --browser dedicated`")
+    if expires - now < EXPIRY_WARN_SECONDS:
+        days = max(1, round((expires - now) / 86400))
+        return (f"warning: account '{row['id']}' ({row['label']}) login "
+                f"cookie expires in about {days} day(s); refresh it with "
+                f"`muse-cli accounts refresh {row['id']}` or sign in again")
+    return None
+
+
 def _check_account(acct):
+    public = _account_row(acct, acct["id"])
     row = {"id": acct["id"], "label": acct["label"], "status": "unknown",
-           "vm_id": acct.get("vm_id"), "identity": None, "error": None}
+           "vm_id": acct.get("vm_id"), "identity": None,
+           "identity_name": acct.get("identity_name"),
+           "has_cookies": public["has_cookies"],
+           "cookie_expires_at": public["cookie_expires_at"],
+           "last_used_at": acct.get("last_used_at"),
+           "last_checked_at": acct.get("last_checked_at"),
+           "error": None}
     try:
         gw = connect(load_config(acct["id"]))
         try:
@@ -554,16 +637,25 @@ def _check_account(acct):
             row["vm_id"] = gw.vm_id
             row["status"] = "signed_in"
             name = row["identity"].get("name") if isinstance(row["identity"], dict) else None
-            account_store.touch(CONFIG_DIR, acct["id"], status="signed_in",
-                                vm_id=gw.vm_id, identity_name=name)
+            row["identity_name"] = name or row["identity_name"]
+            checked = account_store.mark_checked(
+                CONFIG_DIR, acct["id"], status="signed_in",
+                vm_id=gw.vm_id, identity_name=name)
         finally:
             gw.close()
     except AuthError as e:
         row["status"] = "signed_out"
         row["error"] = str(e)
-        account_store.touch(CONFIG_DIR, acct["id"], status="signed_out")
+        checked = account_store.mark_checked(CONFIG_DIR, acct["id"],
+                                             status="signed_out")
     except Exception as e:
+        # Transient failure: unknown, never a false signed_out.
+        row["status"] = "signed_out" if _auth_refused(e) else "unknown"
         row["error"] = f"{type(e).__name__}: {e}"
+        checked = account_store.mark_checked(CONFIG_DIR, acct["id"],
+                                             status=row["status"])
+    if checked:
+        row["last_checked_at"] = checked.get("last_checked_at")
     return row
 
 
@@ -578,6 +670,10 @@ def cmd_accounts_check(args):
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
             rows = list(pool.map(_check_account, accounts))
     out(rows)
+    for row in rows:
+        warning = _expiry_warning(row)
+        if warning:
+            print(warning, file=sys.stderr)
     if any(r["status"] != "signed_in" for r in rows):
         sys.exit(1)
 
@@ -600,6 +696,7 @@ def _usage_row(acct):
     except AuthError as e:
         row["status"] = "signed_out"
         row["error"] = str(e)
+        account_store.mark_checked(CONFIG_DIR, acct["id"], status="signed_out")
     except Exception as e:
         row["error"] = f"{type(e).__name__}: {e}" if not isinstance(
             e, usage_store.UsageUnavailable) else str(e)
@@ -643,6 +740,101 @@ def cmd_accounts_import_connector(args):
         CONFIG_DIR, getattr(args, "from_dir", None) or "~/.muse-bridge",
         overwrite=getattr(args, "overwrite", False))
     out(rows)
+
+
+def cmd_accounts_refresh(args):
+    acct, _ = account_store.get_account(CONFIG_DIR, args.id)
+    # Keep stdout machine-readable: export's "saved ..." line is a notice.
+    with contextlib.redirect_stdout(sys.stderr):
+        cmd_auth_export(argparse.Namespace(
+            browser="refresh", profile=None,
+            account_target=acct["id"], verify=True))
+    acct, _ = account_store.get_account(CONFIG_DIR, acct["id"])
+    out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
+
+
+def _doctor_account(acct, active_id, probe, dedicated):
+    public = _account_row(acct, active_id)
+    row = {**public, "identity": None, "error": None, "probed": probe,
+           "dedicated_browser": dedicated,
+           "dedicated_profile": os.path.isdir(os.path.join(
+               account_store.account_paths(CONFIG_DIR, acct)["account_dir"],
+               "browser-profile"))}
+    problems = []
+
+    def problem(severity, code, message):
+        problems.append({"account_id": acct["id"], "severity": severity,
+                         "code": code, "message": message})
+
+    if not public["has_cookies"]:
+        problem("error", "missing_cookies",
+                f"account '{acct['id']}' has no saved login; run "
+                f"`muse-cli accounts login {acct['id']} --browser dedicated`")
+    warning = _expiry_warning(public)
+    if warning:
+        problem("warning", "cookie_expiring", warning.removeprefix("warning: "))
+    if probe and public["has_cookies"]:
+        checked = _check_account(acct)
+        row.update({k: checked[k] for k in
+                    ("status", "vm_id", "identity", "identity_name",
+                     "last_checked_at", "error")})
+        if checked["status"] == "signed_out":
+            problem("error", "signed_out",
+                    f"account '{acct['id']}' sign-in was refused; sign in "
+                    f"again with `muse-cli accounts login {acct['id']} "
+                    "--browser dedicated`")
+        elif checked["status"] != "signed_in":
+            problem("warning", "probe_failed",
+                    f"account '{acct['id']}' could not be probed "
+                    f"({checked['error']}); status is unknown, not signed out")
+    elif not probe and public["status"] == "signed_out":
+        problem("error", "signed_out",
+                f"account '{acct['id']}' is recorded signed out; sign in "
+                f"again with `muse-cli accounts login {acct['id']} "
+                "--browser dedicated`")
+    row["problems"] = problems
+    return row, problems
+
+
+def cmd_doctor(args):
+    from . import tui as tui_mod
+    accounts, active = account_store.list_accounts(CONFIG_DIR)
+    wanted = _str_arg(args, "doctor_account") or selected_account_id()
+    if wanted:
+        accounts = [account_store.get_account(CONFIG_DIR, wanted)[0]]
+    probe = not getattr(args, "no_probe", False)
+    dedicated = browsers.dedicated_browser_info()
+    if len(accounts) == 1:
+        pairs = [_doctor_account(accounts[0], active, probe, dedicated)]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            pairs = list(pool.map(
+                lambda a: _doctor_account(a, active, probe, dedicated),
+                accounts))
+    rows = [row for row, _ in pairs]
+    problems = [p for _, ps in pairs for p in ps]
+    bun_path = tui_mod.find_bun()
+    version = tui_mod.bun_version(bun_path) if bun_path else None
+    bun = {"available": bool(bun_path), "path": bun_path,
+           "version": ".".join(map(str, version)) if version else None,
+           "usable": bool(version and version >= tui_mod.MIN_BUN)}
+    if not bun["usable"]:
+        problems.append({
+            "account_id": None, "severity": "warning", "code": "bun_missing",
+            "message": "Bun 1.3.14+ not found; the full-screen app cannot "
+                       "run (the plain chat still works)"})
+    if not dedicated["available"]:
+        problems.append({
+            "account_id": None, "severity": "warning",
+            "code": "dedicated_browser_unavailable",
+            "message": f"dedicated sign-in window unavailable: "
+                       f"{dedicated['error']}"})
+    serious = [p for p in problems if p["severity"] == "error"]
+    out({"ok": not serious, "accounts": rows, "bun": bun,
+         "dedicated_browser": dedicated, "problems": problems})
+    if serious:
+        sys.exit(1)
 
 
 def cmd_status(args):
@@ -2047,6 +2239,10 @@ def build_parser():
     p = a.add_parser("check", help="probe sign-in status (all accounts, or one)")
     p.add_argument("id", nargs="?", default=None)
     p.set_defaults(fn=cmd_accounts_check)
+    p = a.add_parser("refresh",
+                     help="re-read the login from the account's dedicated "
+                          "browser profile (no window opens)")
+    p.add_argument("id"); p.set_defaults(fn=cmd_accounts_refresh)
     p = a.add_parser("usage", help="plan usage/quota (all accounts, or one)")
     p.add_argument("id", nargs="?", default=None)
     p.set_defaults(fn=cmd_accounts_usage)
@@ -2074,6 +2270,13 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="made-up data for screenshots; never touches muse.ai")
     p.set_defaults(fn=cmd_tui)
+    p = sub.add_parser("doctor",
+                       help="diagnose accounts, logins, dedicated browser and Bun")
+    p.add_argument("--account", dest="doctor_account", default=None, metavar="ID",
+                   help="only diagnose this account (default: every account)")
+    p.add_argument("--no-probe", action="store_true",
+                   help="do not contact muse.ai; report registry state only")
+    p.set_defaults(fn=cmd_doctor)
     p = sub.add_parser("status", help="VM, session count, unread, identity")
     p.add_argument("--all", action="store_true", help="status of every account, in parallel")
     p.set_defaults(fn=cmd_status)

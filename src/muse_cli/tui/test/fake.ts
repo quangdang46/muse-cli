@@ -47,9 +47,17 @@ export function fakeData() {
 }
 
 export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
-  const accounts = [
-    { id: "personal", label: "Personal", status: "signed_in", connection: "online", has_cookies: true, unread: 2, approvals: 0, thinking: false },
-    { id: "work", label: "Work", status: "signed_in", connection: "online", has_cookies: true, unread: 1, approvals: 0, thinking: false },
+  const accounts: any[] = [
+    { id: "personal", label: "Personal", status: "signed_in", connection: "online", has_cookies: true,
+      identity_name: "Test Muse", vm_id: "vm-personal", unread: 2, approvals: 0, thinking: false,
+      last_used_at: new Date(now - 5 * min).toISOString(),
+      last_checked_at: Math.floor((now - 12 * min) / 1000),
+      cookie_expires_at: Math.floor(now / 1000) + 3 * 24 * 3600, usage_percent: 28 },
+    { id: "work", label: "Work", status: "signed_in", connection: "online", has_cookies: true,
+      identity_name: "Work Muse", vm_id: "vm-work", unread: 1, approvals: 0, thinking: true,
+      last_used_at: Math.floor((now - 2 * 60 * min) / 1000),
+      last_checked_at: new Date(now - 26 * 60 * min).toISOString(),
+      cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: null },
   ]
   const byAccount: Record<string, ReturnType<typeof fakeData>> = { personal: fakeData(), work: fakeData() }
   byAccount.work!.sessions[1] = { ...byAccount.work!.sessions[1]!, session_id: "s-sprint", title: "Sprint board", unread: 1 }
@@ -100,9 +108,43 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         if (!byAccount[id]) {
           byAccount[id] = fakeData()
           approvalsByAccount[id] = []
-          accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", has_cookies: false, unread: 0, approvals: 0, thinking: false })
+          accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", has_cookies: false,
+            identity_name: null, vm_id: null, unread: 0, approvals: 0, thinking: false,
+            last_used_at: null, last_checked_at: null, cookie_expires_at: null, usage_percent: null })
         }
         return { account: accounts.find((a) => a.id === id), accounts, active_account_id: accountId }
+      }
+      case "account_check": {
+        const row = accounts.find((a) => a.id === acct)
+        if (!row) throw { kind: "bad_request", message: `unknown account '${acct}'` }
+        row.last_checked_at = Math.floor(Date.now() / 1000)
+        const ok = row.has_cookies !== false
+        if (ok) Object.assign(row, { status: "signed_in", connection: "online" })
+        return { id: acct, label: row.label, status: ok ? "signed_in" : "signed_out",
+          vm_id: ok ? row.vm_id : null, identity: ok ? { name: row.identity_name } : null,
+          error: ok ? null : "no cookies saved for this account",
+          accounts, active_account_id: accountId }
+      }
+      case "account_rename": {
+        const row = accounts.find((a) => a.id === params.account_id)
+        if (!row) throw { kind: "bad_request", message: `unknown account '${params.account_id}'` }
+        if (!String(params.label ?? "").trim()) throw { kind: "bad_request", message: "label can't be empty" }
+        row.label = String(params.label).trim()
+        return { accounts, active_account_id: accountId }
+      }
+      case "account_remove": {
+        const i = accounts.findIndex((a) => a.id === params.account_id)
+        if (i < 0) throw { kind: "bad_request", message: `unknown account '${params.account_id}'` }
+        if (params.account_id === "default") throw { kind: "bad_request", message: "the default account can't be removed" }
+        if (accounts.length <= 1) throw { kind: "bad_request", message: "can't remove the last account" }
+        accounts.splice(i, 1)
+        delete byAccount[params.account_id]
+        delete approvalsByAccount[params.account_id]
+        if (accountId === params.account_id) {
+          accountId = accounts[0]!.id
+          active = activeByAccount[accountId] ?? null
+        }
+        return { accounts, active_account_id: accountId }
       }
       case "account_usage": {
         if (opts.usageFails) return { account_id: acct, label: acct, usage: null, error: "usage service unavailable" }

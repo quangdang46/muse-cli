@@ -1,7 +1,7 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks, usageDetail } from "./format"
 import type { Account, Approval, ApprovalOption, Chat, Events, LoginProfile, Message, Methods, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
+import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -328,6 +328,91 @@ export class Controller {
     })
   }
 
+  /** Card-per-account overview overlay; refreshes rows + usage behind it. */
+  openAccountsOverview(notice?: AccountNotice | null, index?: number) {
+    const at = index ?? Math.max(0, this.s.accounts.findIndex((a) => a.id === this.s.activeAccountId))
+    this.setOverlay({ kind: "accounts", index: at, notice: notice ?? null })
+    void this.refreshAccounts()
+    void this.refreshUsage()
+  }
+
+  private accountNotice(level: AccountNotice["level"], text: string): AccountNotice {
+    this.toast(text, level === "ok" ? "success" : "error")
+    return { level, text }
+  }
+
+  /** Probe one account's sign-in and quota; outcome as a structured notice. */
+  async checkAccount(accountId: string): Promise<AccountNotice> {
+    const label = this.accountLabel(accountId)
+    try {
+      const res = await this.bridge.request("account_check", { account_id: accountId }, 60_000)
+      if (res.accounts?.length) this.setAccounts(res.accounts, res.active_account_id)
+      else this.patchAccount(accountId, {
+        status: res.status === "signed_in" ? "signed_in" : res.status === "signed_out" ? "signed_out" : "unknown",
+        ...(res.vm_id !== undefined ? { vm_id: res.vm_id } : {}),
+        ...(res.identity?.name ? { identity_name: res.identity.name } : {}),
+        last_checked_at: Math.floor(Date.now() / 1000),
+      })
+      await this.refreshUsage([accountId])
+      if (res.error || res.status !== "signed_in") {
+        return this.accountNotice("error", `✕ ${label}: ${res.error ?? res.status ?? "not signed in"}`)
+      }
+      return this.accountNotice("ok", `✓ ${label}: signed in${res.vm_id ? ` (vm ${res.vm_id})` : ""}`)
+    } catch (e) {
+      return this.accountNotice("error", `✕ ${label}: check failed — ${errText(e)}`)
+    }
+  }
+
+  async renameAccount(accountId: string, label: string): Promise<AccountNotice> {
+    const clean = label.trim()
+    const before = this.accountLabel(accountId)
+    if (!clean) {
+      const notice = this.accountNotice("error", `✕ ${before}: label can't be empty`)
+      this.openAccountsOverview(notice, this.s.accounts.findIndex((a) => a.id === accountId))
+      return notice
+    }
+    try {
+      const res = await this.bridge.request("account_rename", { account_id: accountId, label: clean }, 30_000)
+      this.setAccounts(res.accounts, res.active_account_id)
+      const notice = this.accountNotice("ok", `✓ Renamed "${before}" to "${clean}"`)
+      this.openAccountsOverview(notice, this.s.accounts.findIndex((a) => a.id === accountId))
+      return notice
+    } catch (e) {
+      const notice = this.accountNotice("error", `✕ ${before}: rename failed — ${errText(e)}`)
+      this.openAccountsOverview(notice, this.s.accounts.findIndex((a) => a.id === accountId))
+      return notice
+    }
+  }
+
+  async removeAccount(accountId: string, purge = false): Promise<AccountNotice> {
+    const label = this.accountLabel(accountId)
+    const wasFocused = accountId === this.s.activeAccountId
+    try {
+      const res = await this.bridge.request("account_remove", { account_id: accountId, purge }, 30_000)
+      this.snapshots.delete(accountId)
+      this.store.set((s) => {
+        const composerDrafts = { ...s.composerDrafts }
+        delete composerDrafts[accountId]
+        return {
+          composerDrafts,
+          approvals: s.approvals.filter((a) => (a.account_id ?? s.activeAccountId) !== accountId),
+        }
+      })
+      this.setAccounts(res.accounts, res.active_account_id)
+      const notice = this.accountNotice("ok",
+        `✓ Removed "${label}"${purge ? " and purged its saved login" : " (saved login kept on disk)"}`)
+      if (wasFocused && res.active_account_id && res.active_account_id !== accountId) {
+        await this.switchAccount(res.active_account_id)
+      }
+      if (!this.s.overlay) this.openAccountsOverview(notice)
+      return notice
+    } catch (e) {
+      const notice = this.accountNotice("error", `✕ ${label}: remove failed — ${errText(e)}`)
+      this.openAccountsOverview(notice, this.s.accounts.findIndex((a) => a.id === accountId))
+      return notice
+    }
+  }
+
   private snapshot(): Partial<State> {
     const s = this.s
     return {
@@ -463,7 +548,7 @@ export class Controller {
       }
       // Don't stomp an overlay the user opened while we were fetching.
       const now = this.s.overlay
-      if (now && now.kind !== "login_profiles" && now.kind !== "confirm") return
+      if (now && now.kind !== "login_profiles" && now.kind !== "confirm" && now.kind !== "accounts") return
       // Always the picker: its first row opens a dedicated browser window
       // for this account (no pre-existing profile needed), then any
       // browser profiles already holding a login, then Auto.
@@ -816,8 +901,7 @@ export class Controller {
         this.login()
         return true
       case "accounts":
-        this.store.set({ sidebarPeek: true, focus: "sidebar" })
-        void this.refreshAccounts()
+        this.openAccountsOverview()
         return true
       case "account": {
         const rows = this.s.accounts

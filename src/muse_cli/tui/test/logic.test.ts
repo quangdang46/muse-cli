@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, countUnread } from "../src/controller"
-import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, zone } from "../src/format"
+import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
 import { Store, mergeMessages } from "../src/store"
@@ -214,6 +214,77 @@ describe("Controller", () => {
     expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work"])
     expect(store.get().toasts.some((t) => t.text.includes("usage service"))).toBe(false)
     expect(usageDetail(store.get().accounts[0]!)).toContain("unavailable")
+  })
+
+  test("accounts overview: check, rename, sign-in again, remove with notices", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+
+    // /accounts opens the overview overlay.
+    expect(ctl.runSlash("/accounts")).toBe(true)
+    expect(store.get().overlay?.kind).toBe("accounts")
+
+    // Check now: account_check + usage refresh, structured ok notice.
+    const checked = await ctl.checkAccount("work")
+    expect(checked.level).toBe("ok")
+    expect(checked.text).toContain("Work: signed in")
+    expect(fake.sent.some((r: any) => r.method === "account_check" && r.params.account_id === "work")).toBe(true)
+    expect(fake.sent.some((r: any) => r.method === "account_usage" && r.params.account_id === "work")).toBe(true)
+
+    // Sign in again from the overview opens the dedicated-browser picker.
+    await ctl.askLogin("work")
+    const picker = store.get().overlay
+    expect(picker?.kind).toBe("login_profiles")
+    if (picker?.kind === "login_profiles") expect(picker.accountId).toBe("work")
+    ctl.openAccountsOverview()
+
+    // Rename goes through the bridge and reopens the overview with a notice.
+    const renamed = await ctl.renameAccount("work", "Trading")
+    expect(renamed.level).toBe("ok")
+    expect(fake.sent.find((r: any) => r.method === "account_rename")?.params)
+      .toEqual({ account_id: "work", label: "Trading" })
+    expect(store.get().accounts.find((a) => a.id === "work")!.label).toBe("Trading")
+    const afterRename = store.get().overlay
+    expect(afterRename?.kind).toBe("accounts")
+    if (afterRename?.kind === "accounts") expect(afterRename.notice?.text).toContain("Trading")
+
+    // Removing the focused account switches focus to the bridge's active id.
+    await ctl.switchAccount("work")
+    const removed = await ctl.removeAccount("work", true)
+    expect(removed.level).toBe("ok")
+    expect(removed.text).toContain("purged")
+    expect(fake.sent.find((r: any) => r.method === "account_remove")?.params)
+      .toEqual({ account_id: "work", purge: true })
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal"])
+    expect(store.get().activeAccountId).toBe("personal")
+    expect(store.get().overlay?.kind).toBe("accounts")
+
+    // Removing the last account is refused with a structured error notice.
+    const refused = await ctl.removeAccount("personal")
+    expect(refused.level).toBe("error")
+    expect(refused.text).toContain("last account")
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal"])
+    const afterRefusal = store.get().overlay
+    if (afterRefusal?.kind === "accounts") expect(afterRefusal.notice?.level).toBe("error")
+  })
+
+  test("account card helpers: pill, meter, cookie expiry levels", () => {
+    const base = { id: "x", label: "X", status: "signed_in" as const, connection: "online" as const, has_cookies: true }
+    expect(accountPill(base)).toEqual({ label: "online", level: "ok" })
+    expect(accountPill({ ...base, has_cookies: false })).toEqual({ label: "not connected", level: "crit" })
+    expect(accountPill({ ...base, connection: "auth_needed" as const }).label).toBe("signed out")
+    expect(meterBar(50, 10)).toBe("█████░░░░░")
+    expect(meterBar(null, 4)).toBe("████")
+    expect(meterBar(undefined, 4)).toBe("░░░░")
+    const now = Date.now()
+    expect(cookieExpiry({ ...base, cookie_expires_at: Math.floor(now / 1000) + 3 * 86400 }, now).level).toBe("warn")
+    expect(cookieExpiry({ ...base, cookie_expires_at: Math.floor(now / 1000) - 60 }, now).level).toBe("crit")
+    expect(cookieExpiry({ ...base, cookie_expires_at: Math.floor(now / 1000) + 90 * 86400 }, now).level).toBe("ok")
+    expect(cookieExpiry({ ...base, has_cookies: false }, now).text).toContain("no login saved")
+    expect(whenAgo(null, now)).toBe("never")
+    expect(whenAgo(new Date(now - 2 * 3600_000).toISOString(), now)).toBe("2h ago")
   })
 
   test("connection events keep sign-in status; login while ready force-reconnects", async () => {

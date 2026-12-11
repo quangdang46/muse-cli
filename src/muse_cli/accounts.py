@@ -6,13 +6,18 @@ root. Every other account gets the same files under ``accounts/<id>/``.
 Nothing here talks to the network, and cookie values never enter the
 registry (only a vm_id fingerprint, once a login is verified).
 """
+import calendar
 import json
 import os
 import re
 import shutil
+import threading
 import time
 
 STATUSES = ("signed_in", "signed_out", "unknown")
+# Every account runtime persists health from its own thread; registry
+# read-modify-write must not interleave or accounts.json corrupts.
+_REGISTRY_LOCK = threading.RLock()
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
@@ -84,7 +89,7 @@ def load_registry(config_dir):
 def save_registry(config_dir, registry):
     os.makedirs(config_dir, exist_ok=True)
     path = registry_path(config_dir)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.fchmod(fd, 0o600)
@@ -129,6 +134,31 @@ def account_paths(config_dir, account):
     }
 
 
+def cookie_expires_at(cookies_file):
+    """Epoch seconds when the saved hatch_sess expires, or None.
+
+    None means no saved login, a session cookie, or a hand-copied
+    ``hatch_sess=...`` line (which carries no expiry). Only the expiry
+    column is read; the value never leaves this function.
+    """
+    try:
+        with open(cookies_file) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    expiries = []
+    for line in lines:
+        cols = line.removeprefix("#HttpOnly_").split("\t")
+        if len(cols) >= 7 and cols[0].lower() in ("muse.ai", ".muse.ai") \
+                and cols[5] == "hatch_sess" and cols[6]:
+            try:
+                expiries.append(int(float(cols[4])))
+            except ValueError:
+                pass
+    future = [e for e in expiries if e > 0]
+    return max(future) if future else None
+
+
 def public_account(config_dir, account, active_id):
     paths = account_paths(config_dir, account)
     return {
@@ -140,6 +170,7 @@ def public_account(config_dir, account, active_id):
         "identity_name": account.get("identity_name"),
         "has_cookies": os.path.isfile(paths["cookies_file"])
                        and os.path.getsize(paths["cookies_file"]) > 0,
+        "cookie_expires_at": cookie_expires_at(paths["cookies_file"]),
         "created_at": account.get("created_at"),
         "last_used_at": account.get("last_used_at"),
         "last_checked_at": account.get("last_checked_at"),
@@ -147,6 +178,11 @@ def public_account(config_dir, account, active_id):
 
 
 def add_account(config_dir, label):
+    with _REGISTRY_LOCK:
+        return _add_account(config_dir, label)
+
+
+def _add_account(config_dir, label):
     if not str(label or "").strip():
         raise AccountError("account label is required")
     registry = load_registry(config_dir)
@@ -170,10 +206,17 @@ def add_account(config_dir, label):
 
 
 def remove_account(config_dir, account_id, purge=False):
+    with _REGISTRY_LOCK:
+        return _remove_account(config_dir, account_id, purge)
+
+
+def _remove_account(config_dir, account_id, purge=False):
     account, registry = get_account(config_dir, account_id)
     if account["id"] == "default":
         raise AccountError("the default account holds the legacy login files and "
                            "cannot be removed; rename it instead")
+    if len(registry["accounts"]) <= 1:
+        raise AccountError("cannot remove the last account")
     registry["accounts"] = [a for a in registry["accounts"] if a["id"] != account_id]
     if registry["active_account"] == account_id:
         registry["active_account"] = registry["accounts"][0]["id"]
@@ -184,6 +227,11 @@ def remove_account(config_dir, account_id, purge=False):
 
 
 def rename_account(config_dir, account_id, label):
+    with _REGISTRY_LOCK:
+        return _rename_account(config_dir, account_id, label)
+
+
+def _rename_account(config_dir, account_id, label):
     if not str(label or "").strip():
         raise AccountError("account label is required")
     account, registry = get_account(config_dir, account_id)
@@ -193,6 +241,11 @@ def rename_account(config_dir, account_id, label):
 
 
 def set_active(config_dir, account_id):
+    with _REGISTRY_LOCK:
+        return _set_active(config_dir, account_id)
+
+
+def _set_active(config_dir, account_id):
     account, registry = get_account(config_dir, account_id)
     registry["active_account"] = account["id"]
     save_registry(config_dir, registry)
@@ -200,6 +253,11 @@ def set_active(config_dir, account_id):
 
 
 def update_account(config_dir, account_id, **fields):
+    with _REGISTRY_LOCK:
+        return _update_account(config_dir, account_id, **fields)
+
+
+def _update_account(config_dir, account_id, **fields):
     """Persist status/vm/last-used changes; writes only when something moved."""
     allowed = {"status", "vm_id", "identity_name", "last_used_at", "last_checked_at"}
     fields = {k: v for k, v in fields.items() if k in allowed}
@@ -220,6 +278,53 @@ def update_account(config_dir, account_id, **fields):
         except OSError:
             pass
     return account
+
+
+def _checked_age(account):
+    raw = account.get("last_checked_at")
+    if not raw:
+        return None
+    try:
+        then = calendar.timegm(time.strptime(raw, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return None
+    return time.time() - then
+
+
+def mark_checked(config_dir, account_id, status=None, vm_id=None,
+                 identity_name=None):
+    with _REGISTRY_LOCK:
+        return _mark_checked(config_dir, account_id, status=status,
+                             vm_id=vm_id, identity_name=identity_name)
+
+
+def _mark_checked(config_dir, account_id, status=None, vm_id=None,
+                 identity_name=None):
+    """Persist a health verdict (connector account-health, lite).
+
+    Auth refusals land as signed_out, transient failures as unknown; the
+    registry is only rewritten when a field moved or the last check is
+    over a minute old, so a polling bridge does not churn accounts.json.
+    """
+    if status is not None and status not in STATUSES:
+        raise AccountError(f"invalid account status: {status}")
+    try:
+        account, _registry = get_account(config_dir, account_id)
+    except AccountError:
+        return None
+    fields = {}
+    if status:
+        fields["status"] = status
+    if vm_id:
+        fields["vm_id"] = vm_id
+    if identity_name:
+        fields["identity_name"] = identity_name
+    age = _checked_age(account)
+    if not any(account.get(k) != v for k, v in fields.items()) \
+            and age is not None and age < 60:
+        return account
+    return update_account(config_dir, account_id,
+                          last_checked_at=_now(), **fields)
 
 
 def touch(config_dir, account_id, status=None, vm_id=None, identity_name=None):

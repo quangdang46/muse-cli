@@ -4,9 +4,9 @@ import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { copyText } from "../clipboard"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import type { Approval, ApprovalOption, LoginProfile } from "../protocol"
-import { clock, fuzzyScore, plural, quotePreview, truncate, usageBadge, width, windowOf } from "../format"
-import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
+import type { Account, Approval, ApprovalOption, LoginProfile } from "../protocol"
+import { accountPill, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
+import { SIDEBAR_MIN, VIEWS, sidebarVisible, type AccountNotice, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
 import { TaskHistory } from "./Panels"
@@ -66,6 +66,9 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     { id: "help", group: "Actions", label: "Keys and commands", hint: "F1", run: () => ctl.setOverlay({ kind: "help" }) },
     { id: "quit", group: "Actions", label: "Quit", hint: "Ctrl+Q", run: () => ctl.onQuit() },
   )
+  cmds.push({ id: "accounts-overview", group: "Accounts", icon: "▦", label: "Accounts overview",
+    hint: `${s.accounts.length} account${s.accounts.length === 1 ? "" : "s"}`,
+    run: () => ctl.openAccountsOverview() })
   s.accounts.forEach((a, i) => {
     const badges = [a.approvals ? `${a.approvals} approval${a.approvals > 1 ? "s" : ""}` : "",
       a.unread ? `${a.unread} new` : "", a.connection === "auth_needed" ? "sign in" : ""]
@@ -565,7 +568,7 @@ export function Approvals() {
   )
 }
 
-export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account"; target?: string }) {
+export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account"; target?: string }) {
   const { ctl } = useApp()
   const chat = useS((s) => s.chat)
   const ref = useRef<InputRenderable>(null)
@@ -573,6 +576,7 @@ export function Prompt(props: { title: string; placeholder: string; initial: str
     ctl.setOverlay(null)
     const target = props.target ?? chat.session_id
     if (props.action === "add_account") { if (v.trim()) void ctl.addAccount(v.trim()) }
+    else if (props.action === "rename_account" && target) void ctl.renameAccount(target, v)
     else if (props.action === "new_chat") ctl.newChat(v.trim())
     else if (props.action === "rename" && target && v.trim() && v.trim() !== props.initial) ctl.sessionOp("rename", target, v.trim())
   }
@@ -595,7 +599,7 @@ export function Prompt(props: { title: string; placeholder: string; initial: str
         />
       </box>
       <box flexDirection="row" gap={2} marginBottom={0}>
-        <Kbd k="↵" label={props.action === "new_chat" ? "start chat" : props.action === "add_account" ? "add account" : "save"} dim />
+        <Kbd k="↵" label={props.action === "new_chat" ? "start chat" : props.action === "add_account" ? "add account" : props.action === "rename_account" ? "rename account" : "save"} dim />
         <Kbd k="esc" label="cancel" dim />
         {props.action === "new_chat" ? <text fg={theme.textFaint}>a title is optional</text> : null}
       </box>
@@ -705,6 +709,181 @@ export function LoginProfiles(props: {
   )
 }
 
+const PILL_COLOR = { ok: theme.green, warn: theme.yellow, crit: theme.red, muted: theme.textFaint } as const
+
+/** Card-per-account overview (after muse-ai-connector's AccountLimitCard):
+ *  status pill, quota meter, activity, cookie expiry, and per-account
+ *  actions with a structured ok/error notice instead of silent failure. */
+export function AccountsOverview(props: { index?: number; notice?: AccountNotice | null }) {
+  const { ctl } = useApp()
+  const accounts = useS((s) => s.accounts)
+  const activeAccountId = useS((s) => s.activeAccountId)
+  const dims = useTerminalDimensions()
+  const [idx, setIdx] = useState(props.index ?? 0)
+  const [actionsFor, setActionsFor] = useState<string | null>(null)
+  const [actionIdx, setActionIdx] = useState(0)
+  const [notice, setNotice] = useState<AccountNotice | null>(props.notice ?? null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const sel = Math.max(0, Math.min(idx, accounts.length - 1))
+  const current = accounts[sel]
+
+  const runCheck = async (a: Account) => {
+    setBusyId(a.id)
+    setNotice(null)
+    try { setNotice(await ctl.checkAccount(a.id)) } finally { setBusyId(null) }
+  }
+  const confirmRemove = (a: Account, purge: boolean) => {
+    ctl.setOverlay({
+      kind: "confirm", danger: true,
+      title: `Remove ${a.label}?`,
+      body: purge
+        ? `This removes the account and purges its saved login, browser profile and local state. The muse.ai account itself is untouched.`
+        : `This removes the account from muse-cli but keeps its saved login on disk, so re-adding it later reconnects without signing in again.`,
+      confirm: purge ? "Remove + purge" : "Remove",
+      run: () => void ctl.removeAccount(a.id, purge),
+    })
+  }
+  type Action = { label: string; hint: string; run: (a: Account) => void }
+  const actions: Action[] = [
+    { label: "Switch to this account", hint: "s", run: (a) => { ctl.setOverlay(null); void ctl.switchAccount(a.id) } },
+    { label: "Check now", hint: "c", run: (a) => { setActionsFor(null); void runCheck(a) } },
+    { label: "Sign in again / Connect", hint: "l", run: (a) => void ctl.askLogin(a.id) },
+    { label: "Rename…", hint: "r", run: (a) => ctl.setOverlay({ kind: "prompt", title: `Rename ${a.label}`, placeholder: "New label", initial: a.label, action: "rename_account", target: a.id }) },
+    { label: "Remove account…", hint: "x", run: (a) => confirmRemove(a, false) },
+    { label: "Remove + purge saved login…", hint: "", run: (a) => confirmRemove(a, true) },
+    { label: "Back to cards", hint: "", run: () => setActionsFor(null) },
+  ]
+  const inActions = !!actionsFor && accounts.some((a) => a.id === actionsFor)
+  const actionAccount = inActions ? accounts.find((a) => a.id === actionsFor)! : current
+
+  useKeyboard((key) => {
+    if (!current) return
+    if (inActions) {
+      if (key.name === "up" || (key.ctrl && key.name === "p")) { setActionIdx(Math.max(0, actionIdx - 1)); key.preventDefault() }
+      else if (key.name === "down" || (key.ctrl && key.name === "n")) { setActionIdx(Math.min(actions.length - 1, actionIdx + 1)); key.preventDefault() }
+      else if (key.name === "return") { key.preventDefault(); actions[actionIdx]?.run(actionAccount) }
+      return
+    }
+    if (key.name === "up" || (key.ctrl && key.name === "p")) { setIdx(Math.max(0, sel - 1)); key.preventDefault() }
+    else if (key.name === "down" || (key.ctrl && key.name === "n")) { setIdx(Math.min(accounts.length - 1, sel + 1)); key.preventDefault() }
+    else if (key.name === "return") { key.preventDefault(); setActionsFor(current.id); setActionIdx(0) }
+    else if (key.name === "s") actions[0]!.run(current)
+    else if (key.name === "c") actions[1]!.run(current)
+    else if (key.name === "l") actions[2]!.run(current)
+    else if (key.name === "r") actions[3]!.run(current)
+    else if (key.name === "x") actions[4]!.run(current)
+    else if (key.name === "a") ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })
+  })
+
+  const w = modalWidth(84, dims)
+  const inner = w - 6
+  const cardRows = 6
+  const maxCards = Math.max(1, Math.floor((dims.height - 12) / cardRows))
+  const { start, view } = windowOf(accounts, sel, maxCards)
+  const now = Date.now()
+
+  const card = (a: Account, i: number) => {
+    const on = i === sel
+    const focused = a.id === activeAccountId
+    const pill = accountPill(a)
+    const pct = accountUsagePercent(a)
+    const level = usageLevel(a.usage ?? (pct !== undefined ? { percent_used: pct } : null))
+    const meterColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.metaBlue
+    const plan = a.usage?.plan ?? (a.usage_error ? "usage unavailable" : "usage loading…")
+    const quota = pct === null ? "unlimited" : pct === undefined ? "" : `${Math.round(pct)}% used`
+    const reset = a.usage?.resets_at ? `resets ${new Date(a.usage.resets_at * 1000).toLocaleDateString([], { month: "short", day: "numeric" })}` : ""
+    const expiry = cookieExpiry(a, now)
+    const activity = [
+      a.thinking ? "thinking…" : "idle",
+      `${a.unread ?? 0} unread`,
+      a.approvals ? `${a.approvals} approval${a.approvals > 1 ? "s" : ""}` : "no approvals",
+      `used ${whenAgo(a.last_used_at, now)}`,
+      `checked ${whenAgo(a.last_checked_at, now)}`,
+    ].join(" · ")
+    const title = `${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""}`
+    return (
+      <box key={a.id} flexDirection="column" flexShrink={0} marginBottom={1} paddingX={1}
+        border borderStyle="rounded" borderColor={on ? theme.metaBlue : theme.divider}
+        backgroundColor={on ? theme.selection : theme.surface}
+        onMouseDown={() => setIdx(i)}>
+        <box flexDirection="row" height={1}>
+          <text fg={PILL_COLOR[pill.level]} flexShrink={0}>{"● "}</text>
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none">
+            {truncate(title, Math.max(8, inner - width(pill.label) - 6))}
+          </text>
+          <box flexGrow={1} />
+          <text fg={theme.bg} bg={PILL_COLOR[pill.level]} flexShrink={0}>{` ${pill.label} `}</text>
+        </box>
+        <box flexDirection="row" height={1}>
+          <text fg={meterColor} flexShrink={0}>{meterBar(pct)}</text>
+          <text fg={theme.textSoft} wrapMode="none">{truncate(`  ${[quota, plan, reset].filter(Boolean).join(" · ")}`, Math.max(8, inner - 20))}</text>
+        </box>
+        <text fg={theme.textMuted} wrapMode="none" height={1}>{truncate(activity, inner)}</text>
+        <box flexDirection="row" height={1}>
+          <text fg={PILL_COLOR[expiry.level]} attributes={expiry.level === "warn" || expiry.level === "crit" ? TextAttributes.BOLD : 0} wrapMode="none">
+            {truncate(expiry.text, Math.max(8, inner - 34))}
+          </text>
+          <box flexGrow={1} />
+          {busyId === a.id
+            ? <text fg={theme.yellow} flexShrink={0}>checking…</text>
+            : on ? (
+              <box flexDirection="row" flexShrink={0}>
+                {actions.slice(0, 5).map((act) => (
+                  <box key={act.label} marginLeft={1} onMouseDown={() => act.run(a)}>
+                    <text fg={theme.link}>{act.label.replace("…", "").replace(" to this account", "").replace(" / Connect", "")}</text>
+                  </box>
+                ))}
+              </box>
+            ) : null}
+        </box>
+      </box>
+    )
+  }
+
+  return (
+    <Modal width={84} title="Accounts overview" top={2}>
+      {notice ? (
+        <box border={["left"]} borderColor={notice.level === "ok" ? theme.green : theme.red}
+          backgroundColor={theme.raised} paddingX={1} marginBottom={1}>
+          <text fg={theme.text} wrapMode="word">{notice.text}</text>
+        </box>
+      ) : null}
+      {inActions && actionAccount ? (
+        <box flexDirection="column">
+          <text fg={theme.textMuted} marginBottom={1}>{`Actions for ${actionAccount.label}`}</text>
+          {actions.map((act, i) => {
+            const on = i === actionIdx
+            return (
+              <box key={act.label} flexDirection="row" height={1}
+                backgroundColor={on ? theme.selection : undefined}
+                onMouseDown={() => act.run(actionAccount)}>
+                <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
+                <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">{act.label}</text>
+                <box flexGrow={1} />
+                {act.hint ? <text fg={theme.textFaint} flexShrink={0}>{act.hint}</text> : null}
+              </box>
+            )
+          })}
+        </box>
+      ) : accounts.length ? (
+        <box flexDirection="column">{view.map((a, i) => card(a, start + i))}</box>
+      ) : (
+        <text fg={theme.textMuted}>No accounts yet. Press a to add one.</text>
+      )}
+      <box flexDirection="row" gap={1} marginTop={1} marginBottom={1}>
+        <Kbd k="↑↓" label="Account" dim />
+        <Kbd k="↵" label="Actions" dim />
+        <Kbd k="s c l r x" label="Quick actions" dim />
+        <box flexGrow={1} />
+        <box onMouseDown={() => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })}>
+          <text fg={theme.link}>+ Add</text>
+        </box>
+        <Kbd k="Esc" label="Close" dim />
+      </box>
+    </Modal>
+  )
+}
+
 export function Detail(props: { title: string; subtitle?: string; body: DetailBody; loading?: boolean }) {
   const style = useSyntaxStyle()
   const renderBlock = useRenderBlock()
@@ -745,6 +924,7 @@ const HELP: [string, [string, string][]][] = [
     [
       ["Ctrl+K", "command palette: accounts, chats, spaces, actions"],
       ["Ctrl+1…9", "switch account (all accounts stay online)"],
+      ["/accounts", "accounts overview: usage, expiry, check/rename/remove"],
       ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
       ["Tab", "switch between the chat list and the main pane"],
       ["Ctrl+N", "new side chat"],

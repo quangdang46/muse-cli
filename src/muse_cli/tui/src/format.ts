@@ -287,3 +287,57 @@ export function usageDetail(account: Account): string {
   if (account.usage_error) lines.push(`\n_Last refresh failed: ${account.usage_error}_`)
   return lines.join("\n\n") || `No usage details for **${account.label}**.`
 }
+
+/** Quota percent from either the usage object or the flat row field. */
+export function accountUsagePercent(account: Account): number | null | undefined {
+  return account.usage?.percent_used ?? account.usage_percent
+}
+
+/** Status pill for an account card: label + severity for coloring. */
+export function accountPill(account: Account): { label: string; level: "ok" | "warn" | "crit" | "muted" } {
+  if (account.has_cookies === false) return { label: "not connected", level: "crit" }
+  switch (account.connection) {
+    case "online": return { label: "online", level: "ok" }
+    case "auth_needed": return { label: "signed out", level: "crit" }
+    case "offline": return { label: "offline", level: "warn" }
+    case "connecting": return { label: "connecting", level: "muted" }
+  }
+  if (account.status === "signed_in") return { label: "online", level: "ok" }
+  if (account.status === "signed_out") return { label: "signed out", level: "crit" }
+  return { label: "unknown", level: "muted" }
+}
+
+/** "██████░░░░" quota bar; null percent (unlimited) fills the bar. */
+export function meterBar(percent: number | null | undefined, cells = 18): string {
+  if (percent === null) return "█".repeat(cells)
+  if (percent === undefined || !Number.isFinite(percent)) return "░".repeat(cells)
+  const filled = Math.max(0, Math.min(cells, Math.round((percent / 100) * cells)))
+  return "█".repeat(filled) + "░".repeat(cells - filled)
+}
+
+/** Parse an ISO string / epoch-seconds / epoch-ms timestamp to ms; null if absent. */
+export function timestampMs(value: string | number | null | undefined): number | null {
+  if (value == null || value === "") return null
+  const ms = typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : Date.parse(value)
+  return Number.isFinite(ms) && ms > 0 ? ms : null
+}
+
+/** "2h ago" / "never" for last-used / last-checked fields. */
+export function whenAgo(value: string | number | null | undefined, now = Date.now()): string {
+  const ms = timestampMs(value)
+  if (ms === null) return "never"
+  const label = ago(ms, now)
+  return label === "now" ? "just now" : `${label} ago`
+}
+
+/** Cookie-expiry line for a card, with warn (<7 days) / crit (expired, none) levels. */
+export function cookieExpiry(account: Account, now = Date.now()): { text: string; level: "ok" | "warn" | "crit" | "muted" } {
+  if (account.has_cookies === false) return { text: "no login saved — connect this account", level: "crit" }
+  const ms = timestampMs(account.cookie_expires_at)
+  if (ms === null) return { text: "login expiry unknown", level: "muted" }
+  const days = Math.floor((ms - now) / 86_400_000)
+  const date = new Date(ms).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })
+  if (ms <= now) return { text: `login expired ${date} — sign in again`, level: "crit" }
+  if (days < 7) return { text: `login expires in ${Math.max(0, days)}d (${date}) — sign in again soon`, level: "warn" }
+  return { text: `login expires ${date}`, level: "ok" }
+}

@@ -496,6 +496,35 @@ class DedicatedLoginTest(unittest.TestCase):
         self.assertIn("Firefox", str(cm.exception))
         self.assertEqual(self.launched, [])
 
+    def test_read_dedicated_profile_without_window(self):
+        self.firefox_store([("hatch_sess", "sess-1", ".muse.ai", 4102444800)])
+        jar, source = browsers.read_dedicated_profile(self.profile_dir)
+        self.assertEqual(source, "dedicated firefox profile")
+        self.assertEqual(jar[0]["value"], "sess-1")
+        self.assertEqual(self.launched, [])
+
+    def test_read_dedicated_profile_not_signed_in_yet(self):
+        self.firefox_store([("other", "x", ".muse.ai", 4102444800)])
+        with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                    "no muse.ai sign-in yet"):
+            browsers.read_dedicated_profile(self.profile_dir)
+        with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                    "no dedicated browser profile"):
+            browsers.read_dedicated_profile(
+                os.path.join(self.tmp.name, "missing"))
+
+    def test_dedicated_browser_info(self):
+        with patch.object(browsers, "_dedicated_browser", create=True), \
+                patch.object(browsers, "_find_dedicated_browser",
+                             return_value=("firefox", "firefox", "/usr/bin/firefox")):
+            self.assertEqual(browsers.dedicated_browser_info(),
+                             {"available": True, "browser": "firefox",
+                              "kind": "firefox", "error": None})
+        with patch.object(browsers, "_find_dedicated_browser", return_value=None):
+            info = browsers.dedicated_browser_info()
+            self.assertFalse(info["available"])
+            self.assertTrue(info["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
