@@ -9,6 +9,11 @@ export function Header(props: { width: number; divider: boolean }) {
   const view = useS((s) => s.view)
   const conn = useS((s) => s.connection)
   const unread = useS((s) => s.unread)
+  const accounts = useS((s) => s.accounts)
+  const activeAccountId = useS((s) => s.activeAccountId)
+  const account = accounts.find((a) => a.id === activeAccountId)
+  const otherUnread = accounts.filter((a) => a.id !== activeAccountId)
+    .reduce((n, a) => n + (a.unread ?? 0) + (a.approvals ?? 0), 0)
   const demo = useS((s) => s.demo)
   const busy = useS((s) => s.awaiting)
   const tick = useTick(90, busy)
@@ -24,6 +29,11 @@ export function Header(props: { width: number; divider: boolean }) {
       <box flexDirection="row" flexShrink={0} marginRight={compact ? 1 : 3}>
         {busy ? <GradientText text="◆" bold phase={tick / 30} wave /> : <text fg={theme.link}>◆</text>}
         <text fg={theme.text} attributes={TextAttributes.BOLD}>{" muse"}</text>
+        {accounts.length > 1 && account && !minimal ? (
+          <box onMouseDown={() => ctl.store.set({ sidebarPeek: true, focus: "sidebar" })}>
+            <text fg={theme.link} selectable={false}>{` · ${account.label}`}</text>
+          </box>
+        ) : null}
       </box>
       <box flexDirection="row" flexGrow={1} minWidth={0} gap={compact ? 0 : 1} overflow="hidden">
         {VIEWS.map((v) => {
@@ -41,6 +51,9 @@ export function Header(props: { width: number; divider: boolean }) {
       </box>
       <box flexDirection="row" flexShrink={0} gap={1}>
         {demo ? <text fg={theme.yellow}>demo</text> : null}
+        {otherUnread > 0 ? (
+          <text><span fg={theme.yellow} bg={theme.selection}>{` +${otherUnread > 99 ? "99+" : otherUnread} `}</span></text>
+        ) : null}
         {unread > 0 ? (
           <text>
             <span fg={theme.link} bg={theme.selection}>{` ${unread > 99 ? "99+" : unread} `}</span>

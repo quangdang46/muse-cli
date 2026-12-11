@@ -66,6 +66,19 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     { id: "help", group: "Actions", label: "Keys and commands", hint: "F1", run: () => ctl.setOverlay({ kind: "help" }) },
     { id: "quit", group: "Actions", label: "Quit", hint: "Ctrl+Q", run: () => ctl.onQuit() },
   )
+  s.accounts.forEach((a, i) => {
+    const badges = [a.approvals ? `${a.approvals} approval${a.approvals > 1 ? "s" : ""}` : "",
+      a.unread ? `${a.unread} new` : "", a.connection === "auth_needed" ? "sign in" : ""]
+      .filter(Boolean).join(" · ")
+    cmds.push({
+      id: `account-${a.id}`, group: "Accounts", icon: a.id === s.activeAccountId ? "●" : "○",
+      label: a.id === s.activeAccountId ? `${a.label} (current)` : `Switch to ${a.label}`,
+      hint: badges || `Ctrl+${i + 1}`,
+      run: () => void ctl.switchAccount(a.id),
+    })
+  })
+  cmds.push({ id: "add-account", group: "Accounts", label: "Add account…",
+    run: () => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" }) })
   for (const x of s.sessions.data ?? []) {
     const main = !x.session_id
     cmds.push({
@@ -139,13 +152,14 @@ function Modal(props: { width: number; title?: string; children: ReactNode; bord
 export function Palette(props: { query: string }) {
   const { ctl } = useApp()
   const sessions = useS((x) => x.sessions)
+  const accounts = useS((x) => x.accounts)
   const chat = useS((x) => x.chat)
   const sidebarOpen = useS((x) => x.sidebarOpen)
   const space = useS((x) => x.view)
   const [q, setQ] = useState(props.query)
   const [idx, setIdx] = useState(0)
   const dims = useTerminalDimensions()
-  const all = useMemo(() => paletteCommands(ctl, ctl.store.get(), dims.width), [ctl, sessions, chat, sidebarOpen, space, dims.width])
+  const all = useMemo(() => paletteCommands(ctl, ctl.store.get(), dims.width), [ctl, sessions, accounts, chat, sidebarOpen, space, dims.width])
   const list = useMemo(() => {
     if (!q.trim()) return all
     return all
@@ -386,7 +400,7 @@ export function ApprovalBar(props: { width: number; inset: number }) {
         {approvals.length === 1 ? "Approval needed" : `${plural(approvals.length, "approval")} waiting`}
       </text>
       <text fg={theme.textSoft} selectable={false} wrapMode="none" flexShrink={1}>
-        {truncate(a.action, Math.max(8, props.width - 42))}
+        {truncate(a.account_label ? `${a.account_label}: ${a.action}` : a.action, Math.max(8, props.width - 42))}
       </text>
       <box flexGrow={1} />
       <Kbd k="F2" label="Review" dim />
@@ -493,7 +507,7 @@ export function Approvals() {
           <box key={a.id} flexDirection="row" height={1} flexShrink={0} paddingX={1} backgroundColor={on ? theme.selection : undefined}>
             <text fg={on ? "#FFFFFF" : theme.yellow} selectable={false}>{on ? "› " : "  "}</text>
             <text fg={on ? "#FFFFFF" : theme.text} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={1} selectable={false}>
-              {truncate(a.action, modalWidth - 26)}
+              {truncate(a.account_label ? `${a.account_label}: ${a.action}` : a.action, modalWidth - 26)}
             </text>
             <box flexGrow={1} />
             <text fg={theme.textMuted} wrapMode="none" selectable={false}>
@@ -542,14 +556,15 @@ export function Approvals() {
   )
 }
 
-export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }) {
+export function Prompt(props: { title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account"; target?: string }) {
   const { ctl } = useApp()
   const chat = useS((s) => s.chat)
   const ref = useRef<InputRenderable>(null)
   const submit = (v: string) => {
     ctl.setOverlay(null)
     const target = props.target ?? chat.session_id
-    if (props.action === "new_chat") ctl.newChat(v.trim())
+    if (props.action === "add_account") { if (v.trim()) void ctl.addAccount(v.trim()) }
+    else if (props.action === "new_chat") ctl.newChat(v.trim())
     else if (props.action === "rename" && target && v.trim() && v.trim() !== props.initial) ctl.sessionOp("rename", target, v.trim())
   }
   return (
@@ -571,7 +586,7 @@ export function Prompt(props: { title: string; placeholder: string; initial: str
         />
       </box>
       <box flexDirection="row" gap={2} marginBottom={0}>
-        <Kbd k="↵" label={props.action === "new_chat" ? "start chat" : "save"} dim />
+        <Kbd k="↵" label={props.action === "new_chat" ? "start chat" : props.action === "add_account" ? "add account" : "save"} dim />
         <Kbd k="esc" label="cancel" dim />
         {props.action === "new_chat" ? <text fg={theme.textFaint}>a title is optional</text> : null}
       </box>
@@ -652,7 +667,8 @@ const HELP: [string, [string, string][]][] = [
   [
     "Everywhere",
     [
-      ["Ctrl+K", "command palette: chats, spaces, actions"],
+      ["Ctrl+K", "command palette: accounts, chats, spaces, actions"],
+      ["Ctrl+1…9", "switch account (all accounts stay online)"],
       ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
       ["Tab", "switch between the chat list and the main pane"],
       ["Ctrl+N", "new side chat"],
@@ -668,7 +684,7 @@ const HELP: [string, [string, string][]][] = [
     [
       ["↵", "send"],
       ["Shift+↵  Ctrl+J", "new line"],
-      ["/", "commands: /new /rename /feed /login …"],
+      ["/", "commands: /account /accounts /new /rename /feed /login …"],
       ["Ctrl+R", "quote a message with your next reply"],
       ["Ctrl+G", "dictate, then stop to put the text in the box (or click 🎙)"],
       ["↑ in an empty box", "bring back what you sent"],

@@ -108,6 +108,7 @@ function Overlay() {
 export function App() {
   const { ctl, store } = useApp()
   const phase = useS((s) => s.phase)
+  const activeAccountId = useS((s) => s.activeAccountId)
   const view = useS((s) => s.view)
   const focus = useS((s) => s.focus)
   const overlay = useS((s) => s.overlay)
@@ -186,14 +187,14 @@ export function App() {
           ctl.showDetail(`${it.v.emoji ? `${it.v.emoji} ` : ""}${it.v.title}`, feedMeta(it.v), async () => feedDetail(it.v))
           return true
         case "goal":
-          ctl.showDetail(it.v.title, it.v.status, async () => goalDetail(await ctl.bridge.request("goal", { id: it.v.id })) || it.v.subtitle || "")
+          ctl.showDetail(it.v.title, it.v.status, async () => goalDetail(await ctl.request("goal", { id: it.v.id })) || it.v.subtitle || "")
           return true
         case "idea":
-          ctl.showDetail(it.v.title, `${it.section}  ·  press x in the list to have your Muse do it`, async () => ideaDetail(await ctl.bridge.request("idea", { id: it.v.id })) || it.v.summary || "")
+          ctl.showDetail(it.v.title, `${it.section}  ·  press x in the list to have your Muse do it`, async () => ideaDetail(await ctl.request("idea", { id: it.v.id })) || it.v.summary || "")
           return true
         case "task":
           ctl.showDetail(taskName(it.v), undefined, async () => {
-            const res = await ctl.bridge.request("task_runs", { job: it.v.id, limit: 10 })
+            const res = await ctl.request("task_runs", { job: it.v.id, limit: 10 })
             return { task: it.v, runs: res.runs ?? [] }
           })
           return true
@@ -204,7 +205,7 @@ export function App() {
           if (mainWidth - 4 >= MAIL_SPLIT) ctl.openMailThread(it.v.id)
           else
             ctl.showDetail(it.v.subject || "(no subject)", it.v.last_from, async () => {
-              const res = await ctl.bridge.request("email_thread", { id: it.v.id })
+              const res = await ctl.request("email_thread", { id: it.v.id })
               return (res.messages ?? []).map((m) => `**${m.from ?? ""}** · ${m.date ?? ""}\n\n${m.text ?? ""}`).join("\n\n---\n\n")
             })
           return true
@@ -326,6 +327,10 @@ export function App() {
       }
       return
     }
+    if (key.ctrl && /^[1-9]$/.test(name)) {
+      const account = s.accounts[Number(name) - 1]
+      if (account) return done(), void ctl.switchAccount(account.id)
+    }
     if (key.ctrl && (name === "k" || name === "p")) return done(), ctl.setOverlay({ kind: "palette", query: "" })
     if (key.ctrl && name === "n") return done(), ctl.setOverlay({ kind: "prompt", title: "New chat", placeholder: "What's it about?", initial: "", action: "new_chat" })
     if (key.ctrl && name === "b") return done(), store.set({ sidebarOpen: !docked, sidebarPeek: false })
@@ -405,7 +410,7 @@ export function App() {
                 <ChatHeading width={mainWidth} inset={chatInset} top={docked ? 2 : dims.height >= 24 ? 1 : 0} docked={docked} />
                 <Transcript ref={transcript} inset={chatInset} compact={compact} />
                 <ApprovalBar width={chatWidth} inset={chatInset} />
-                <Composer ref={composer} width={mainWidth} inset={chatInset} compact={compact} inlineSend={inlineSend} focused={focus === "composer" && !overlay} />
+                <Composer key={activeAccountId} ref={composer} width={mainWidth} inset={chatInset} compact={compact} inlineSend={inlineSend} focused={focus === "composer" && !overlay} />
               </>
             ) : (
               <Panel view={view} width={mainWidth - 4} />

@@ -17,6 +17,8 @@ export const SLASH = [
   { cmd: "/mail", args: "", desc: "Muse Mail inbox" },
   { cmd: "/files", args: "", desc: "Files in this chat" },
   { cmd: "/history", args: "", desc: "Load older messages" },
+  { cmd: "/account", args: "[name|number]", desc: "Switch account" },
+  { cmd: "/accounts", args: "", desc: "Show all accounts" },
   { cmd: "/login", args: "", desc: "Sign in again from your browser" },
   { cmd: "/help", args: "", desc: "Keys and commands" },
   { cmd: "/quit", args: "", desc: "Leave muse-cli" },
@@ -44,7 +46,9 @@ const KEYS = [
 ]
 
 export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: number; inset: number; compact: boolean; inlineSend: boolean }>(function Composer(props, ref) {
-  const { ctl } = useApp()
+  const { ctl, store } = useApp()
+  // Keyed by account in App, so this instance only ever holds one account's draft.
+  const accountId = useS((s) => s.activeAccountId)
   const messages = useS((s) => s.messages)
   const awaiting = useS((s) => s.awaiting)
   const dictation = useS((s) => s.dictation)
@@ -113,10 +117,25 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     const t = ta.current
     if (!t) return
     setText(t.plainText)
+    const drafts = store.get().composerDrafts
+    if (drafts[accountId] !== t.plainText) store.set({ composerDrafts: { ...drafts, [accountId]: t.plainText } })
     // virtualLineCount stops at the visible height; the total counts wrapped lines too.
     setLines(Math.max(1, Math.min(8, t.editorView.getTotalVirtualLineCount() || t.lineCount || 1)))
     setPick(0)
   }
+
+  // Restore this account's unsent draft (switching accounts remounts the composer).
+  useEffect(() => {
+    const t = ta.current
+    const draft = store.get().composerDrafts[accountId]
+    if (t && draft && !t.plainText) {
+      t.setText(draft)
+      t.gotoBufferEnd()
+      sync()
+      setTimeout(sync, 16)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Rewrap after a resize (or the chat list opening), once the new width is laid out.
   useEffect(() => {

@@ -179,6 +179,37 @@ A Netscape jar (only `muse.ai` rows are read) or `{"hatch_sess": "..."}` JSON al
 muse-cli status    # VM id, chat count, unread, identity: install + auth proven
 ```
 
+## Several accounts
+
+One install can hold several muse.ai accounts. The original login is the
+`default` account; added accounts keep their own cookies/tokens/chat state
+under `~/.config/muse-cli/accounts/<id>/`, registered in `accounts.json`.
+Never print cookie values from any of them.
+
+```bash
+muse-cli accounts list                       # ids, labels, sign-in status, vm ids
+muse-cli auth profiles                       # browser profiles holding a muse.ai login
+muse-cli accounts add work --profile <p>     # save that profile's login as account "work"
+muse-cli accounts login work --profile <p>   # refresh one account's login
+muse-cli accounts check                      # probe every account (exit 1 if any is signed out)
+muse-cli accounts use work                   # make it the default account
+muse-cli --account work status               # any command on one account
+MUSE_CLI_ACCOUNT=work muse-cli threads       # same, via the environment
+muse-cli status --all                        # every account's status, in parallel
+muse-cli accounts import-connector           # import from muse-ai-connector (~/.muse-bridge)
+muse-cli accounts rename work "Work Muse"
+muse-cli accounts remove work --purge        # registry entry, and with --purge its login files
+```
+
+Adding an account verifies the exported login's VM against the accounts
+already registered: exporting the same muse.ai account twice is refused and
+the target account's old login is restored. Each account is a distinct
+personal agent (own memory, files, goals, mail); never route a message to a
+different account than the user named. In the full-screen app every account
+stays connected: `Ctrl+1`…`Ctrl+9`, `/account <name>`, or the Accounts
+section of the chat list switches focus, and badges show background unread,
+approvals and thinking per account.
+
 ## Everyday commands
 
 ```bash

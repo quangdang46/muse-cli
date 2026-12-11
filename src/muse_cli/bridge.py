@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from . import __version__, audio, cli, extras, media
+from . import __version__, accounts as account_store, audio, cli, extras, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
@@ -41,7 +41,7 @@ FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
@@ -527,11 +527,16 @@ class Backend:
     wait = WAIT
     demo = False
 
-    def __init__(self, emit, clock=time.monotonic, connect=None, cfg=None):
+    def __init__(self, emit, clock=time.monotonic, connect=None, cfg=None,
+                 account_id=None, account_label=None):
         self.emit = emit
         self.clock = clock
         self.connect_fn = connect or cli.connect
         self.cfg = cfg
+        self.account_id = account_id or (cfg or {}).get("account_id") or "default"
+        self.account_label = account_label or (cfg or {}).get("account_label") or self.account_id
+        self.background = False
+        self.unread_count = 0
         self.tracker = Tracker(emit, quiet=self.quiet, wait=self.wait)
         self._gw = None
         self.state = None
@@ -550,18 +555,26 @@ class Backend:
 
     # -- state the plain chat shares (overridden by the demo) ---------------
     def load_state(self):
-        return load_state()
+        return load_state((self.cfg or {}).get("chat_file"))
 
     def save_state(self, st):
-        save_state(st)
+        save_state(st, (self.cfg or {}).get("chat_file"))
 
     def config(self):
         if self.cfg is None:
-            self.cfg = cli.load_config()
+            self.cfg = cli.load_config(self.account_id)
+            self.account_label = self.cfg.get("account_label") or self.account_label
         return self.cfg
 
     def run_login(self):
-        cli.cmd_auth_export(None)
+        cli.cmd_auth_export(argparse.Namespace(account_target=self.account_id))
+
+    def interval(self, name):
+        """Poll cadence; background accounts poll slower, sends stay fast."""
+        base = getattr(self, name)
+        if not self.background or name == "send_poll":
+            return base
+        return base * (4 if name == "approval_poll" else 2)
 
     def download_dir(self):
         return os.path.expanduser(DOWNLOADS)
@@ -587,7 +600,7 @@ class Backend:
             self.failures, self.backoff, self.reconnect_at = 0, 0, None
             now = self.clock()
             self.next_poll, self.next_unread = now, now + self.unread_poll
-            self.next_approvals = now + 2
+            self.next_approvals = now + (8 if self.background else 2)
             self.approval_failures = 0
             self.set_state("online")
         return self._gw
@@ -663,7 +676,7 @@ class Backend:
                 self.poll_approvals()
         self.expire_approvals()
         if self.tracker.check_idle(self.clock()):
-            self.next_poll = self.clock() + self.idle_poll
+            self.next_poll = self.clock() + self.interval("idle_poll")
 
     def poll(self):
         t = self.tracker
@@ -683,7 +696,7 @@ class Backend:
             self.failed(e)
             return
         finally:
-            self.next_poll = self.clock() + (self.send_poll if t.sending else self.idle_poll)
+            self.next_poll = self.clock() + (self.send_poll if t.sending else self.interval("idle_poll"))
         self.failures = 0
         t.update(events, self.clock())
 
@@ -708,7 +721,7 @@ class Backend:
             BACKOFF_MAX, self.approval_poll * 2 ** min(self.approval_failures, 4))
 
     def poll_approvals(self):
-        self.next_approvals = self.clock() + self.approval_poll
+        self.next_approvals = self.clock() + self.interval("approval_poll")
         try:
             rows = self.fetch_approvals()
         except AuthError as e:
@@ -732,6 +745,11 @@ class Backend:
             self.failed(e)
             return
         self.failures = 0
+        if isinstance(d, dict):
+            for key in ("total", "unread", "count", "unread_count"):
+                if isinstance(d.get(key), (int, float)):
+                    self.unread_count = int(d[key])
+                    break
         self.emit("unread", d)
 
     def chat_gone(self, session_id):
@@ -750,6 +768,27 @@ class Backend:
         if not isinstance(params, dict):
             raise BadRequest("params must be an object")
         return getattr(self, "m_" + method)(params)
+
+    def _add_account(self, params):
+        if self.demo:
+            raise BadRequest("demo accounts are fixed; add real accounts with "
+                             "`muse-cli accounts add <label>`")
+        label = params.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise BadRequest("'label' must be a non-empty string")
+        acct = account_store.add_account(cli.CONFIG_DIR, label)
+        cfg = cli.load_config(acct["id"])
+        backend = Backend(self._tagged(acct["id"]), cfg=cfg,
+                          account_id=acct["id"], account_label=acct["label"])
+        tagged = self._tagged(acct["id"])
+        backend.emit = tagged
+        backend.tracker.emit = tagged
+        runtime = _Runtime(backend)
+        self.runtimes[acct["id"]] = runtime
+        backend.background = True
+        runtime.start()
+        return {"account": backend.account_row(), "accounts": self.account_rows(),
+                "active_account_id": self.active_id}
 
     def error_of(self, e):
         """Map an exception to a protocol error object."""
@@ -805,8 +844,36 @@ class Backend:
             ident = gw.call_json("identity")
         except (GatewayError, TimeoutError):
             ident = None
-        return {"vm_id": gw.vm_id, "chat": chat_of(st.get("session_id"), st.get("title")),
+        return {"account_id": self.account_id, "account_label": self.account_label,
+                "vm_id": gw.vm_id, "chat": chat_of(st.get("session_id"), st.get("title")),
                 "identity": ident}
+
+    def m_accounts(self, p):
+        return {"accounts": [self.account_row()], "active_account_id": self.account_id}
+
+    def account_row(self):
+        state = self.state[0] if self.state else "connecting"
+        return {"id": self.account_id, "label": self.account_label,
+                "status": {"online": "signed_in", "auth_needed": "signed_out"}.get(state, "unknown"),
+                "connection": state,
+                "connection_detail": self.state[1] if self.state else None,
+                "vm_id": self._gw.vm_id if self._gw is not None else None,
+                "unread": self.unread_count,
+                "approvals": len(self.approvals_rows),
+                "thinking": bool(self.tracker.sending),
+                "active": not self.background}
+
+    def m_account_check(self, p):
+        try:
+            gw = self.gw()
+            ident = gw.call_json("identity")
+            return {"id": self.account_id, "label": self.account_label,
+                    "status": "signed_in", "vm_id": gw.vm_id, "identity": ident,
+                    "error": None}
+        except AuthError as e:
+            return {"id": self.account_id, "label": self.account_label,
+                    "status": "signed_out", "vm_id": None, "identity": None,
+                    "error": str(e)}
 
     def m_login(self, p):
         buf = io.StringIO()
@@ -826,7 +893,7 @@ class Backend:
                 self.gw()
             except Exception as e:
                 buf.write(f"signed in, but could not connect: {e}\n")
-        return {"ok": ok, "log": buf.getvalue()}
+        return {"ok": ok, "log": buf.getvalue(), "account_id": self.account_id}
 
     def m_sessions(self, p):
         d = self.gw().call_json("sessions.list")
@@ -845,7 +912,7 @@ class Backend:
             raise
         chat = chat_of(sid, title)
         self.tracker.open(sid, events)
-        self.next_poll = self.clock() + self.idle_poll
+        self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
         return {"chat": chat, "messages": to_messages(events)}
 
@@ -861,6 +928,18 @@ class Backend:
     def m_send(self, p):
         text = _str(p, "text")
         reply_to = _str(p, "in_reply_to", required=False)
+        if not self.tracker.active:
+            # Sending to an account whose chat was never opened (a background
+            # account, or one still connecting) opens its last chat first;
+            # gw() inside m_open connects on demand.
+            st = self.load_state()
+            try:
+                self.m_open({"session_id": st.get("session_id"),
+                             "title": st.get("title")})
+            except GatewayError as e:
+                if not (st.get("session_id") and is_not_found(e)):
+                    raise
+                self.m_open({"session_id": None, "title": "main chat"})
         sid = self.need_chat()
         gw = self.gw()
         try:
@@ -893,7 +972,7 @@ class Backend:
             events = []
         chat = chat_of(sid, d.get("title") or title or "new conversation")
         self.tracker.open(sid, events)
-        self.next_poll = self.clock() + self.idle_poll
+        self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
         return {"chat": chat}
 
@@ -913,7 +992,7 @@ class Backend:
     def m_approvals(self, p):
         rows = self.fetch_approvals()
         self.approval_failures = 0
-        self.next_approvals = self.clock() + self.approval_poll
+        self.next_approvals = self.clock() + self.interval("approval_poll")
         self.publish_approvals(rows)
         return {"pending": rows}
 
@@ -952,7 +1031,8 @@ class Backend:
         sess = gw.call_json("sessions.list")
         unread = gw.call_json("chat.unread_count")
         ident = gw.call_json("identity")
-        return {"vm_id": gw.vm_id, "sessions": len(sess.get("sessions", [])),
+        return {"account_id": self.account_id, "vm_id": gw.vm_id,
+                "sessions": len(sess.get("sessions", [])),
                 "unread": unread, "identity": ident}
 
     def m_feed(self, p):
@@ -1159,6 +1239,242 @@ class Backend:
         return {"stopping": self.voice.stop()}
 
 
+class _Runtime:
+    """One account's Backend on its own worker thread.
+
+    Gateway calls for an account stay serialized on that thread (one
+    WebSocket consumer), while accounts run in parallel: a slow or dead
+    account never blocks monitoring or sending on the others.
+    """
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.queue = queue.Queue()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run, name=f"muse-account-{backend.account_id}", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _run(self):
+        backend = self.backend
+        try:
+            backend.gw()  # connect eagerly so every account is monitored
+        except Exception:
+            pass  # state event already emitted; tick() handles reconnect
+        while not self.stop.is_set():
+            timeout = min(1.0, max(0.01, backend.next_wake() - backend.clock()))
+            try:
+                item = self.queue.get(timeout=timeout)
+            except queue.Empty:
+                item = None
+            if item is not None:
+                method, params, reply = item
+                try:
+                    reply.put(("ok", backend.dispatch(method, params)))
+                except Exception as e:
+                    try:
+                        error = backend.error_of(e)
+                    except Exception:
+                        error = {"kind": "internal", "message": f"{type(e).__name__}: {e}"}
+                    reply.put(("error", e, error))
+            try:
+                backend.tick()
+            except Exception as e:
+                backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
+        backend.close()
+
+    def call(self, method, params):
+        reply = queue.Queue(maxsize=1)
+        self.queue.put((method, params, reply))
+        outcome = reply.get()
+        if outcome[0] == "error":
+            _tag, exc, error = outcome
+            exc.error_dict = error
+            raise exc
+        return outcome[1]
+
+    def close(self):
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=5)
+
+
+class Supervisor:
+    """Routes bridge requests to per-account runtimes; tags every event."""
+
+    def __init__(self, emit, demo=False, backends=None, active_id=None):
+        self.emit = emit
+        self.demo = demo
+        self.clock = time.monotonic
+        self.after = []
+        self.audio_owner = None
+        self.runtimes = {}
+        if backends is None:
+            backends, active_id = self._make_backends(demo, active_id)
+        for backend in backends:
+            tagged = self._tagged(backend.account_id)
+            backend.emit = tagged
+            backend.tracker.emit = tagged
+            self.runtimes[backend.account_id] = _Runtime(backend)
+        self.active_id = active_id if active_id in self.runtimes else next(iter(self.runtimes))
+        self._set_focus(self.active_id)
+        for runtime in self.runtimes.values():
+            runtime.start()
+
+    def _make_backends(self, demo, active_id):
+        if demo:
+            from .demo import DemoBackend, DEMO_ACCOUNTS
+            backends = [DemoBackend(self._tagged(a["id"]), account_id=a["id"],
+                                    account_label=a["label"], variant=a["variant"])
+                        for a in DEMO_ACCOUNTS]
+            return backends, active_id or DEMO_ACCOUNTS[0]["id"]
+        accounts, active = account_store.list_accounts(cli.CONFIG_DIR)
+        selected = active_id or cli.selected_account_id()
+        if selected in {a["id"] for a in accounts}:
+            active = selected
+        backends = []
+        for acct in accounts:
+            cfg = cli.load_config(acct["id"])
+            backends.append(Backend(self._tagged(acct["id"]), cfg=cfg,
+                                    account_id=acct["id"], account_label=acct["label"]))
+        return backends, active
+
+    def _tagged(self, account_id):
+        def emit(name, data):
+            if isinstance(data, dict):
+                data = {**data, "account_id": account_id}
+                if name == "dictation" and data.get("state") in ("done", "error"):
+                    if self.audio_owner == account_id:
+                        self.audio_owner = None
+                if name == "voice_call" and data.get("state") in ("ended", "error"):
+                    if self.audio_owner == account_id:
+                        self.audio_owner = None
+            self.emit(name, data)
+        return emit
+
+    def _set_focus(self, account_id):
+        self.active_id = account_id
+        for aid, runtime in self.runtimes.items():
+            runtime.backend.background = aid != account_id
+
+    def account_rows(self):
+        rows = []
+        registry = {}
+        if not self.demo:
+            accounts, _active = account_store.list_accounts(cli.CONFIG_DIR)
+            registry = {a["id"]: account_store.public_account(cli.CONFIG_DIR, a, self.active_id)
+                        for a in accounts}
+        for aid, runtime in self.runtimes.items():
+            row = {**registry.get(aid, {}), **runtime.backend.account_row()}
+            row["active"] = aid == self.active_id
+            rows.append(row)
+        return rows
+
+    def _runtime(self, params):
+        account_id = params.get("account_id") if isinstance(params, dict) else None
+        if account_id is not None and not isinstance(account_id, str):
+            raise BadRequest("'account_id' must be a string")
+        account_id = account_id or self.active_id
+        runtime = self.runtimes.get(account_id)
+        if runtime is None:
+            raise BadRequest(f"unknown account '{account_id}'")
+        return account_id, runtime
+
+    def dispatch(self, method, params):
+        if method not in METHODS:
+            raise BadRequest(f"unknown method '{method}'")
+        if not isinstance(params, dict):
+            raise BadRequest("params must be an object")
+        self.after = []
+        if method == "ping":
+            return {"pong": True}
+        if method == "shutdown":
+            return {}
+        if method == "accounts":
+            return {"accounts": self.account_rows(), "active_account_id": self.active_id}
+        if method == "account_add":
+            return self._add_account(params)
+        # One microphone: stop goes to whoever owns the audio session.
+        if method in ("dictation_stop", "voice_call_stop") and self.audio_owner:
+            params = {**params, "account_id": self.audio_owner}
+        account_id, runtime = self._runtime(params)
+        if method in ("dictation_start", "voice_call_start"):
+            if self.audio_owner and self.audio_owner != account_id:
+                owner = self.runtimes[self.audio_owner].backend
+                raise BadRequest(f"audio is busy on account '{owner.account_label}'")
+        if method == "connect":
+            self._set_focus(account_id)
+        try:
+            result = runtime.call(method, params)
+        except Exception as e:
+            if method != "connect":
+                raise
+            # One account failing to sign in must not hide the others.
+            st = runtime.backend.load_state()
+            result = {"account_id": account_id,
+                      "account_label": runtime.backend.account_label,
+                      "vm_id": None, "identity": None,
+                      "chat": chat_of(st.get("session_id"), st.get("title")),
+                      "auth_error" if isinstance(e, AuthError) else "connection_error": str(e)}
+        if method in ("dictation_start", "voice_call_start"):
+            self.audio_owner = account_id
+        if method in ("dictation_stop", "voice_call_stop") and params.get("cancel"):
+            self.audio_owner = None
+        backend = runtime.backend
+        self.after = [(name, {**data, "account_id": account_id} if isinstance(data, dict) else data)
+                      for name, data in backend.after]
+        backend.after = []
+        if isinstance(result, dict) and method in ("connect", "login", "account_check"):
+            result = {**result, "accounts": self.account_rows(),
+                      "active_account_id": self.active_id}
+        if isinstance(result, dict):
+            for key in ("pending", "sessions"):
+                rows = result.get(key)
+                if isinstance(rows, list):
+                    for row in rows:
+                        if isinstance(row, dict):
+                            row.setdefault("account_id", account_id)
+        return result
+
+    def _add_account(self, params):
+        if self.demo:
+            raise BadRequest("demo accounts are fixed; add real accounts with "
+                             "`muse-cli accounts add <label>`")
+        label = params.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise BadRequest("'label' must be a non-empty string")
+        acct = account_store.add_account(cli.CONFIG_DIR, label)
+        cfg = cli.load_config(acct["id"])
+        backend = Backend(self._tagged(acct["id"]), cfg=cfg,
+                          account_id=acct["id"], account_label=acct["label"])
+        tagged = self._tagged(acct["id"])
+        backend.emit = tagged
+        backend.tracker.emit = tagged
+        runtime = _Runtime(backend)
+        self.runtimes[acct["id"]] = runtime
+        backend.background = True
+        runtime.start()
+        return {"account": backend.account_row(), "accounts": self.account_rows(),
+                "active_account_id": self.active_id}
+
+    def error_of(self, e):
+        return getattr(e, "error_dict", None) or {
+            "kind": "bad_request" if isinstance(e, BadRequest) else "internal",
+            "message": str(e)}
+
+    def next_wake(self):
+        return self.clock() + 1
+
+    def tick(self):
+        pass  # each runtime thread ticks its own backend
+
+    def close(self):
+        for runtime in self.runtimes.values():
+            runtime.close()
+
+
 def handle(backend, writer, raw):
     """Answer one request line; False when the bridge should exit."""
     try:
@@ -1238,10 +1554,7 @@ def isolate_stdout():
 
 
 def make_backend(demo, emit):
-    if demo:
-        from .demo import DemoBackend
-        return DemoBackend(emit)
-    return Backend(emit)
+    return Supervisor(emit, demo=demo)
 
 
 def main(argv=None):

@@ -9,6 +9,8 @@ export const SIDEBAR_WIDTH = 32
 
 export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { width?: number; picker?: boolean }) {
   const { ctl } = useApp()
+  const accounts = useS((s) => s.accounts)
+  const activeAccountId = useS((s) => s.activeAccountId)
   const sessions = useS((s) => s.sessions)
   const chat = useS((s) => s.chat)
   const view = useS((s) => s.view)
@@ -52,6 +54,45 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
       backgroundColor={theme.bg}
       {...(picker ? { paddingX: 1 } : { border: ["right"] as const, borderColor: focused ? theme.metaBlue : theme.divider })}
     >
+      {accounts.length > 1 || !picker ? (
+        <box flexDirection="column" flexShrink={0} paddingBottom={1} border={["bottom"]} borderColor={theme.divider}>
+          <box flexDirection="row" paddingLeft={titleInset} paddingRight={1} paddingTop={1} height={2}>
+            <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>Accounts</text>
+            <box flexGrow={1} />
+            <box onMouseDown={() => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })}>
+              <text fg={theme.link} selectable={false}>+ Add</text>
+            </box>
+          </box>
+          {accounts.map((a, i) => {
+            const on = a.id === activeAccountId
+            const dot = a.connection === "online" ? theme.green
+              : a.connection === "auth_needed" ? theme.yellow
+              : a.connection === "offline" ? theme.red : theme.textFaint
+            const badges = [
+              a.thinking ? "…" : "",
+              a.approvals ? `⚠${a.approvals}` : "",
+              a.unread ? String(a.unread > 99 ? "99+" : a.unread) : "",
+            ].filter(Boolean).join(" ")
+            return (
+              <box key={a.id} flexDirection="row" height={1} flexShrink={0}
+                backgroundColor={on ? theme.card : undefined}
+                {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
+                onMouseDown={() => void ctl.switchAccount(a.id)}>
+                <text width={titleInset - (picker ? 0 : 1)} flexShrink={0} selectable={false} wrapMode="none">
+                  <span fg={dot}>●</span><span>{picker ? "  " : " "}</span>
+                </text>
+                <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
+                  selectable={false} wrapMode="none" maxWidth={Math.max(6, contentWidth - titleInset - width(badges) - 6)}>
+                  {truncate(a.label, Math.max(6, contentWidth - titleInset - width(badges) - 6))}
+                </text>
+                <box flexGrow={1} />
+                {badges ? <text fg={a.approvals ? theme.yellow : theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
+                <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
+              </box>
+            )
+          })}
+        </box>
+      ) : null}
       <box flexDirection="row" paddingLeft={titleInset} paddingRight={1} paddingTop={1} height={2} flexShrink={0}>
         <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>
           Chats

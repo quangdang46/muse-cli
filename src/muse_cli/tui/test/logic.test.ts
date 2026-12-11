@@ -131,6 +131,88 @@ describe("Controller", () => {
     expect(store.get().phase).toBe("ready")
   })
 
+  test("accounts switch state, background events badge, approvals aggregate", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work"])
+    expect(store.get().activeAccountId).toBe("personal")
+
+    await ctl.switchAccount("work")
+    await until(() => store.get().sessions.status === "ready")
+    expect(store.get().activeAccountId).toBe("work")
+    expect(store.get().messages.map((m) => m.seq)).toEqual([210, 211])
+    expect(store.get().sessions.data!.map((x) => x.title)).toContain("Sprint board")
+
+    const before = store.get().accounts.find((a) => a.id === "personal")!.unread ?? 0
+    fake.emitEvent("message", { account_id: "personal", session_id: null, message: {
+      seq: 999, id: "assistant-999", role: "assistant", text: "background reply",
+      at_ms: Date.now(), final: true, push: false, files: [] } })
+    await until(() => (store.get().accounts.find((a) => a.id === "personal")!.unread ?? 0) === before + 1)
+    expect(store.get().activeAccountId).toBe("work")
+    expect(store.get().messages.map((m) => m.seq)).toEqual([210, 211])
+    expect(store.get().toasts.some((t) => t.text.includes("Personal replied"))).toBe(true)
+
+    await ctl.send("hello work")
+    const send = fake.sent.find((r: any) => r.method === "send")
+    expect(send.params.account_id).toBe("work")
+
+    fake.setApprovals([{ id: "ap-work", session_id: null, title: "Post?", action: "Post to GitHub",
+      summary: "", details: [], expires_at_ms: null, revision: 1,
+      options: [{ kind: "allow_once", label: "Allow" }, { kind: "deny", label: "Deny" }] }], "work")
+    fake.setApprovals([{ id: "ap-personal", session_id: null, title: "Mail?", action: "Send mail",
+      summary: "", details: [], expires_at_ms: null, revision: 1,
+      options: [{ kind: "allow_once", label: "Allow" }, { kind: "deny", label: "Deny" }] }], "personal")
+    await until(() => store.get().approvals.length === 2)
+    const personalApproval = store.get().approvals.find((a) => a.id === "ap-personal")!
+    expect(personalApproval.account_label).toBe("Personal")
+    await ctl.decideApproval(personalApproval, personalApproval.options[0]!)
+    const decide = fake.sent.find((r: any) => r.method === "approval_decide")
+    expect(decide.params.account_id).toBe("personal")
+
+    expect(ctl.runSlash("/account 1")).toBe(true)
+    await until(() => store.get().activeAccountId === "personal")
+    await until(() => store.get().messages.some((m) => m.seq === 13))
+  })
+
+  test("connection events keep sign-in status; login while ready force-reconnects", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    const work = () => store.get().accounts.find((a) => a.id === "work")!
+    expect(work().status).toBe("signed_in")
+
+    // connecting/offline must not erase the known sign-in status.
+    fake.emitEvent("connection", { account_id: "work", state: "offline", detail: "network down" })
+    await until(() => work().connection === "offline")
+    expect(work().status).toBe("signed_in")
+    fake.emitEvent("connection", { account_id: "work", state: "connecting" })
+    await until(() => work().connection === "connecting")
+    expect(work().status).toBe("signed_in")
+    fake.emitEvent("connection", { account_id: "work", state: "auth_needed" })
+    await until(() => work().status === "signed_out")
+    fake.emitEvent("connection", { account_id: "work", state: "online" })
+    await until(() => work().status === "signed_in")
+
+    // Login for the already-focused, already-ready account must reconnect,
+    // reopen the chat and refresh sessions instead of returning early.
+    store.set({ messages: [], sessions: { status: "idle" }, connection: "auth_needed" })
+    const mark = fake.sent.length
+    await ctl.login("personal")
+    const methods = fake.sent.slice(mark).map((r: any) => r.method)
+    expect(methods).toContain("login")
+    expect(methods.indexOf("connect")).toBeGreaterThan(methods.indexOf("login"))
+    expect(methods).toContain("open")
+    expect(methods).toContain("sessions")
+    expect(fake.sent.slice(mark).find((r: any) => r.method === "connect").params.account_id).toBe("personal")
+    expect(store.get().connection).toBe("online")
+    expect(store.get().messages.map((m) => m.seq)).toEqual([10, 11, 12, 13])
+    await until(() => store.get().sessions.status === "ready")
+    expect(store.get().sessions.data!.length).toBe(3)
+  })
+
   test("openUrl hands only web links to the system opener", () => {
     const ctl = new Controller(new Bridge(createFakeTransport()), new Store())
     const calls: string[][] = []

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react"
 import type {
+  Account,
   Approval,
   Chat,
   ChatFile,
@@ -38,7 +39,7 @@ export type Overlay =
   | { kind: "palette"; query: string }
   | { kind: "help" }
   | { kind: "copy" }
-  | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }
+  | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }
@@ -59,6 +60,10 @@ export type State = {
   phaseDetail: string
   version: string
   demo: boolean
+  accounts: Account[]
+  activeAccountId: string
+  /** Unsent message-box text per account id, so drafts never cross accounts. */
+  composerDrafts: Record<string, string>
   connection: ConnectionState
   connectionDetail: string
   vmId: string
@@ -117,6 +122,9 @@ export function initialState(): State {
     phaseDetail: "Starting up",
     version: "",
     demo: false,
+    accounts: [],
+    activeAccountId: "",
+    composerDrafts: {},
     connection: "connecting",
     connectionDetail: "",
     vmId: "",
