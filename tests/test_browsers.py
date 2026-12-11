@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import json
 import unittest
 from unittest.mock import patch
 
@@ -413,6 +414,32 @@ class FakeProc:
         return 0
 
 
+class FakeCdpWs:
+    """DevTools websocket double: answers Storage.getCookies from a queue."""
+
+    def __init__(self, cookie_batches):
+        self.batches = list(cookie_batches)
+        self.requests = []
+        self.closed = False
+
+    def send_bytes(self, data, timeout=None):
+        self.requests.append(json.loads(data))
+
+    def recv(self, timeout=None):
+        cookies = self.batches.pop(0) if len(self.batches) > 1 else self.batches[0]
+        reply = {"id": self.requests[-1]["id"],
+                 "result": {"cookies": cookies}}
+        return json.dumps(reply).encode(), 1
+
+    def close(self):
+        self.closed = True
+
+
+def cdp_cookie(name, value, domain=".muse.ai", expires=4102444800):
+    return {"name": name, "value": value, "domain": domain, "path": "/",
+            "secure": True, "expires": expires}
+
+
 class DedicatedLoginTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -420,111 +447,123 @@ class DedicatedLoginTest(unittest.TestCase):
         self.profile_dir = os.path.join(self.tmp.name, "browser-profile")
         self.launched = []
         self.proc = FakeProc()
+        self.ws = FakeCdpWs([[cdp_cookie("hatch_sess", "sess-1")]])
 
     def launch(self, argv, **kw):
         self.launched.append(argv)
+        os.makedirs(self.profile_dir, exist_ok=True)
+        with open(os.path.join(self.profile_dir, "DevToolsActivePort"),
+                  "w") as fh:
+            fh.write("9222\n/devtools/browser/abc\n")
         return self.proc
 
-    def firefox_store(self, rows):
-        os.makedirs(self.profile_dir, exist_ok=True)
-        db = sqlite3.connect(os.path.join(self.profile_dir, "cookies.sqlite"))
-        db.execute("CREATE TABLE moz_cookies (originAttributes TEXT NOT NULL DEFAULT '', "
-                   "name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER)")
-        db.executemany("INSERT INTO moz_cookies VALUES ('',?,?,?,?,?,1)",
-                       [(n, v, h, "/", e) for n, v, h, e in rows])
-        db.commit()
-        db.close()
+    def ws_connect(self, url, timeout):
+        self.ws_url = url
+        return self.ws
 
-    def test_firefox_dedicated_exports_after_sign_in(self):
-        self.firefox_store([("hatch_sess", "sess-1", ".muse.ai", 4102444800),
-                            ("other", "x", "example.com", 4102444800)])
+    def login(self, **kw):
+        kw.setdefault("timeout", 5)
+        kw.setdefault("poll", 0.01)
+        kw.setdefault("launch", self.launch)
+        kw.setdefault("ws_connect", self.ws_connect)
         with patch.object(browsers, "_dedicated_browser",
-                          return_value=("firefox", "firefox", "/usr/bin/firefox")):
-            jar, source = browsers.dedicated_login(
-                self.profile_dir, timeout=5, poll=0.01, launch=self.launch)
-        self.assertEqual(source, "dedicated firefox profile")
+                          return_value=("chrome", "/usr/bin/google-chrome")):
+            return browsers.dedicated_login(self.profile_dir, **kw)
+
+    def test_chrome_cdp_exports_after_sign_in(self):
+        self.ws = FakeCdpWs([
+            [],   # not signed in yet; keep polling
+            [cdp_cookie("hatch_sess", "sess-1"),
+             cdp_cookie("other", "x", domain="example.com"),
+             cdp_cookie("stale", "y", expires=1000)],
+        ])
+        jar, source = self.login()
+        self.assertEqual(source, "dedicated chrome profile")
         self.assertEqual([(c["name"], c["value"]) for c in jar],
                          [("hatch_sess", "sess-1")])
         argv = self.launched[0]
-        self.assertIn("-no-remote", argv)
-        self.assertEqual(argv[argv.index("-profile") + 1], self.profile_dir)
+        self.assertIn(f"--user-data-dir={self.profile_dir}", argv)
+        self.assertIn("--remote-debugging-port=0", argv)
+        self.assertIn("--new-window", argv)
         self.assertEqual(argv[-1], "https://muse.ai/")
+        self.assertEqual(self.ws_url, "ws://127.0.0.1:9222/devtools/browser/abc")
+        self.assertEqual([r["method"] for r in self.ws.requests],
+                         ["Storage.getCookies"] * 2)
         self.assertTrue(self.proc.terminated)
+        self.assertTrue(self.ws.closed)
         if sys.platform != "win32":
             self.assertEqual(os.stat(self.profile_dir).st_mode & 0o777, 0o700)
 
-    def test_chromium_dedicated_decrypts_own_store(self):
-        make_db(os.path.join(self.profile_dir, "Default", "Network", "Cookies"),
-                [row(".muse.ai", "hatch_sess", "sess-2", expires=14000000000000000)])
-        asked = []
-        with patch.object(browsers, "_dedicated_browser",
-                          return_value=("chromium", "chrome", "/Applications/Chrome")):
-            jar, source = browsers.dedicated_login(
-                self.profile_dir, timeout=5, poll=0.01, launch=self.launch,
-                key_for=lambda service, account: asked.append(service) or KEY,
-                decrypt=fake_decrypt)
-        self.assertEqual(source, "dedicated chrome profile")
-        self.assertEqual(jar[0]["value"], "sess-2")
-        self.assertEqual(asked, ["Chrome Safe Storage"])
-        argv = self.launched[0]
-        self.assertIn(f"--user-data-dir={self.profile_dir}", argv)
-        self.assertTrue(self.proc.terminated)
-
     def test_timeout_without_sign_in_saves_nothing(self):
-        with patch.object(browsers, "_dedicated_browser",
-                          return_value=("firefox", "firefox", "/usr/bin/firefox")):
-            with self.assertRaises(browsers.BrowserCookieError) as cm:
-                browsers.dedicated_login(self.profile_dir, timeout=0.05,
-                                         poll=0.01, launch=self.launch)
+        self.ws = FakeCdpWs([[]])
+        with self.assertRaises(browsers.BrowserCookieError) as cm:
+            self.login(timeout=0.05)
         self.assertIn("timed out", str(cm.exception))
         self.assertTrue(self.proc.terminated)
 
     def test_window_closed_before_sign_in(self):
         self.proc = FakeProc(exited=True)
-        with patch.object(browsers, "_dedicated_browser",
-                          return_value=("firefox", "firefox", "/usr/bin/firefox")):
-            with self.assertRaises(browsers.BrowserCookieError) as cm:
-                browsers.dedicated_login(self.profile_dir, timeout=60,
-                                         poll=0.01, launch=self.launch)
+        self.ws = FakeCdpWs([[]])
+        with self.assertRaises(browsers.BrowserCookieError) as cm:
+            self.login(timeout=60)
         self.assertIn("closed before sign-in", str(cm.exception))
 
-    def test_no_browser_is_a_clear_error(self):
-        with patch.object(browsers, "supported", return_value=False), \
-                patch.object(browsers, "_firefox_exe", return_value=None):
+    def test_no_chrome_is_a_clear_error(self):
+        with patch.object(browsers, "_find_dedicated_browser",
+                          return_value=None):
             with self.assertRaises(browsers.BrowserCookieError) as cm:
                 browsers.dedicated_login(self.profile_dir, launch=self.launch)
-        self.assertIn("Firefox", str(cm.exception))
+        self.assertIn("install Google Chrome", str(cm.exception))
         self.assertEqual(self.launched, [])
 
-    def test_read_dedicated_profile_without_window(self):
-        self.firefox_store([("hatch_sess", "sess-1", ".muse.ai", 4102444800)])
-        jar, source = browsers.read_dedicated_profile(self.profile_dir)
-        self.assertEqual(source, "dedicated firefox profile")
+    def test_macos_apps_found_in_user_applications(self):
+        home_app = os.path.expanduser(
+            "~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        with patch.object(browsers.os.path, "isfile",
+                          side_effect=lambda p: p == home_app), \
+                patch.object(browsers.os, "access", return_value=True), \
+                patch.object(browsers.shutil, "which", return_value=None):
+            self.assertEqual(browsers._find_dedicated_browser(),
+                             ("chrome", home_app))
+
+    def test_read_dedicated_profile_headless(self):
+        os.makedirs(self.profile_dir)
+        with patch.object(browsers, "_dedicated_browser",
+                          return_value=("chrome", "/usr/bin/google-chrome")):
+            jar, source = browsers.read_dedicated_profile(
+                self.profile_dir, launch=self.launch,
+                ws_connect=self.ws_connect, poll=0.01)
+        self.assertEqual(source, "dedicated chrome profile")
         self.assertEqual(jar[0]["value"], "sess-1")
-        self.assertEqual(self.launched, [])
+        self.assertIn("--headless=new", self.launched[0])
+        self.assertTrue(self.proc.terminated)
 
     def test_read_dedicated_profile_not_signed_in_yet(self):
-        self.firefox_store([("other", "x", ".muse.ai", 4102444800)])
-        with self.assertRaisesRegex(browsers.BrowserCookieError,
-                                    "no muse.ai sign-in yet"):
-            browsers.read_dedicated_profile(self.profile_dir)
-        with self.assertRaisesRegex(browsers.BrowserCookieError,
-                                    "no dedicated browser profile"):
-            browsers.read_dedicated_profile(
-                os.path.join(self.tmp.name, "missing"))
+        os.makedirs(self.profile_dir)
+        self.ws = FakeCdpWs([[]])
+        with patch.object(browsers, "_dedicated_browser",
+                          return_value=("chrome", "/usr/bin/google-chrome")):
+            with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                        "no muse.ai sign-in yet"):
+                browsers.read_dedicated_profile(
+                    self.profile_dir, launch=self.launch,
+                    ws_connect=self.ws_connect, poll=0.01)
+            with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                        "no dedicated browser profile"):
+                browsers.read_dedicated_profile(
+                    os.path.join(self.tmp.name, "missing"))
 
     def test_dedicated_browser_info(self):
-        with patch.object(browsers, "_dedicated_browser", create=True), \
-                patch.object(browsers, "_find_dedicated_browser",
-                             return_value=("firefox", "firefox", "/usr/bin/firefox")):
+        with patch.object(browsers, "_find_dedicated_browser",
+                          return_value=("chrome", "/usr/bin/google-chrome")):
             self.assertEqual(browsers.dedicated_browser_info(),
-                             {"available": True, "browser": "firefox",
-                              "kind": "firefox", "error": None})
-        with patch.object(browsers, "_find_dedicated_browser", return_value=None):
+                             {"available": True, "browser": "chrome",
+                              "kind": "chromium", "error": None})
+        with patch.object(browsers, "_find_dedicated_browser",
+                          return_value=None):
             info = browsers.dedicated_browser_info()
             self.assertFalse(info["available"])
-            self.assertTrue(info["error"])
-
+            self.assertIn("Chrome", info["error"])
 
 if __name__ == "__main__":
     unittest.main()

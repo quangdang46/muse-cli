@@ -210,19 +210,60 @@ def remove_account(config_dir, account_id, purge=False):
         return _remove_account(config_dir, account_id, purge)
 
 
+def _purge_tree(path):
+    """Remove a tree, retrying read-only files; raise with the remedy."""
+    errors = []
+
+    def on_error(fn, target, _exc):
+        try:
+            os.chmod(target, 0o700)
+            fn(target)
+        except OSError as e:
+            errors.append(f"{target}: {e}")
+
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, onerror=on_error)
+    elif os.path.lexists(path):
+        try:
+            os.remove(path)
+        except OSError as e:
+            errors.append(f"{path}: {e}")
+    if errors or os.path.lexists(path):
+        raise AccountError(
+            "could not delete " + "; ".join(errors or [path]) +
+            "; close the dedicated browser window for this account and "
+            "retry the removal")
+
+
+def _purge_account_files(config_dir, account):
+    if account["path"] != ".":
+        _purge_tree(account_dir(config_dir, account))
+        return
+    # The default account shares the config root with the registry and
+    # every other account: delete only its own legacy files and its
+    # dedicated browser profile, never the root itself.
+    paths = account_paths(config_dir, account)
+    for path in (paths["config_file"], paths["cookies_file"],
+                 paths["cookies_file"] + ".bak", paths["tokens_file"],
+                 paths["chat_file"], paths["history_file"]):
+        _purge_tree(path)
+    _purge_tree(os.path.join(config_dir, "browser-profile"))
+
+
 def _remove_account(config_dir, account_id, purge=False):
     account, registry = get_account(config_dir, account_id)
-    if account["id"] == "default":
-        raise AccountError("the default account holds the legacy login files and "
-                           "cannot be removed; rename it instead")
     if len(registry["accounts"]) <= 1:
-        raise AccountError("cannot remove the last account")
+        raise AccountError(
+            "cannot remove the last account; add another account first "
+            "(`muse-cli accounts add <label>`), then remove this one")
+    if purge:
+        # Purge first: if a browser still holds the profile open the
+        # account stays registered and the removal can simply be retried.
+        _purge_account_files(config_dir, account)
     registry["accounts"] = [a for a in registry["accounts"] if a["id"] != account_id]
     if registry["active_account"] == account_id:
         registry["active_account"] = registry["accounts"][0]["id"]
     save_registry(config_dir, registry)
-    if purge:
-        shutil.rmtree(account_dir(config_dir, account), ignore_errors=True)
     return account
 
 

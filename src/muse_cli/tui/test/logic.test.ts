@@ -233,11 +233,11 @@ describe("Controller", () => {
     expect(fake.sent.some((r: any) => r.method === "account_check" && r.params.account_id === "work")).toBe(true)
     expect(fake.sent.some((r: any) => r.method === "account_usage" && r.params.account_id === "work")).toBe(true)
 
-    // Sign in again from the overview opens the dedicated-browser picker.
-    await ctl.askLogin("work")
-    const picker = store.get().overlay
-    expect(picker?.kind).toBe("login_profiles")
-    if (picker?.kind === "login_profiles") expect(picker.accountId).toBe("work")
+    // Sign in again from the overview opens the Chrome sign-in prompt.
+    ctl.askLogin("work")
+    const prompt = store.get().overlay
+    expect(prompt?.kind).toBe("confirm")
+    if (prompt?.kind === "confirm") expect(prompt.confirm).toBe("Open Chrome to sign in")
     ctl.openAccountsOverview()
 
     // Rename goes through the bridge and reopens the overview with a notice.
@@ -324,39 +324,36 @@ describe("Controller", () => {
     expect(store.get().sessions.data!.length).toBe(3)
   })
 
-  test("new account asks to Connect with a profile picker; expired keeps its title", async () => {
+  test("new account asks to Connect via Chrome; expired keeps its title", async () => {
     const fake = createFakeTransport()
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
 
     // Adding an account with no cookies yet: "Connect", not "expired",
-    // and a picker whose first row is the dedicated browser window.
+    // one action only, and no browser-profile scan is ever requested.
     await ctl.addAccount("Trading")
-    await until(() => store.get().overlay?.kind === "login_profiles")
+    await until(() => store.get().overlay?.kind === "confirm")
     const overlay = store.get().overlay as any
     expect(overlay.title).toBe("Connect Trading")
-    expect(overlay.accountId).toBe("trading")
-    expect(overlay.profiles.map((p: any) => `${p.browser}/${p.profile}`))
-      .toEqual(["firefox/personal.default", "chrome/Profile 1"])
-    expect(fake.sent.some((r: any) => r.method === "login_profiles" && r.params.account_id === "trading")).toBe(true)
+    expect(overlay.confirm).toBe("Open Chrome to sign in")
+    expect(fake.sent.some((r: any) => r.method === "login_profiles")).toBe(false)
 
-    // Picking a profile sends login with that browser/profile.
-    overlay.pick({ browser: "chrome", profile: "Profile 1" })
+    // Confirming opens the dedicated Chrome login for this account.
+    overlay.run()
     await until(() => fake.sent.some((r: any) => r.method === "login"))
     const login = fake.sent.find((r: any) => r.method === "login")
-    expect(login.params).toEqual({ account_id: "trading", browser: "chrome", profile: "Profile 1" })
+    expect(login.params).toEqual({ account_id: "trading", browser: "dedicated" })
     await until(() => store.get().accounts.find((a) => a.id === "trading")!.has_cookies === true)
 
     // An account that had cookies and lost its login still says "expired".
-    await ctl.askLogin("work")
+    ctl.askLogin("work")
     const expired = store.get().overlay as any
-    expect(expired.kind).toBe("login_profiles")
+    expect(expired.kind).toBe("confirm")
     expect(expired.title).toBe("Work: muse.ai login expired")
-
-    // Dedicated choice: login request carries browser:"dedicated" only.
+    expect(expired.confirm).toBe("Open Chrome to sign in")
     const mark = fake.sent.length
-    expired.pick({ browser: "dedicated" })
+    expired.run()
     await until(() => fake.sent.slice(mark).some((r: any) => r.method === "login"))
     expect(fake.sent.slice(mark).find((r: any) => r.method === "login").params)
       .toEqual({ account_id: "work", browser: "dedicated" })
@@ -368,7 +365,7 @@ describe("Controller", () => {
     const ctl = new Controller(new Bridge(fake), store)
     await ctl.boot()
     await ctl.addAccount("Trading")
-    await until(() => store.get().overlay?.kind === "login_profiles")
+    await until(() => store.get().overlay?.kind === "confirm")
     await ctl.switchAccount("personal")
     const toastsBefore = store.get().toasts.length
     fake.emitEvent("connection", { account_id: "trading", state: "auth_needed" })
@@ -379,6 +376,68 @@ describe("Controller", () => {
     // But a background account that had cookies expiring still toasts.
     fake.emitEvent("connection", { account_id: "work", state: "auth_needed" })
     await until(() => store.get().toasts.some((t) => t.text.includes("Work: sign-in expired")))
+  })
+
+  test("slow account_add shows the account at once and recovers from timeout", async () => {
+    const fake = createFakeTransport({ methodDelayMs: { account_add: 120 } })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    ctl.accountTimeoutMs = 30
+    const adding = ctl.addAccount("Trading")
+    // Optimistic row + progress toast immediately, before the bridge answers.
+    expect(store.get().accounts.some((a) => a.label === "Trading" && a.connection === "connecting")).toBe(true)
+    expect(store.get().toasts.some((t) => t.text.includes("Adding account"))).toBe(true)
+    await adding
+    // No bogus timeout error toast; the created account is focused and
+    // the connect prompt opens without waiting for a connect round-trip.
+    expect(store.get().toasts.some((t) => t.level === "error")).toBe(false)
+    expect(store.get().accounts.map((a) => a.id)).toContain("trading")
+    expect(store.get().accounts.some((a) => a.id.startsWith("adding:"))).toBe(false)
+    expect(store.get().activeAccountId).toBe("trading")
+    await until(() => store.get().overlay?.kind === "confirm")
+    expect((store.get().overlay as any).title).toBe("Connect Trading")
+  })
+
+  test("remove works for a default account and recovers from timeout", async () => {
+    const fake = createFakeTransport({ methodDelayMs: { account_remove: 120 } })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    // A "default" account is removable while others remain.
+    await ctl.addAccount("Default")
+    await until(() => store.get().accounts.some((a) => a.id === "default"))
+    ctl.setOverlay(null)
+    ctl.accountTimeoutMs = 30
+    const removedDefault = await ctl.removeAccount("default", true)
+    expect(removedDefault.level).toBe("ok")
+    expect(store.get().accounts.some((a) => a.id === "default")).toBe(false)
+    // Removing the focused account while Work remains also succeeds
+    // despite the response timing out.
+    const removed = await ctl.removeAccount("personal", false)
+    expect(removed.level).toBe("ok")
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["work"])
+    expect(store.get().activeAccountId).toBe("work")
+    expect(store.get().overlay?.kind).toBe("accounts")
+  })
+
+  test("dedicated login gives immediate feedback and surfaces bridge failure", async () => {
+    const fake = createFakeTransport({ loginFails: "could not open a browser: no Chrome or Firefox found" })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    const loggingIn = ctl.login("work", { browser: "dedicated" })
+    // Immediate feedback, before the bridge answers; focus moved without
+    // waiting for a connect round-trip.
+    expect(store.get().toasts.some((t) => t.text.includes("Opening Chrome"))).toBe(true)
+    expect(store.get().phaseDetail).toContain("Opening Chrome")
+    expect(store.get().activeAccountId).toBe("work")
+    await loggingIn
+    expect(store.get().loginBusy).toBe(false)
+    expect(store.get().toasts.some((t) =>
+      t.level === "error" && t.text.includes("no Chrome or Firefox found"))).toBe(true)
+    // Back at the connect prompt, not a dead end.
+    await until(() => store.get().overlay?.kind === "confirm")
   })
 
   test("openUrl hands only web links to the system opener", () => {

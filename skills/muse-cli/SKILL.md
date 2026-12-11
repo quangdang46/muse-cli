@@ -204,13 +204,14 @@ muse-cli status --all                        # every account's status, in parall
 muse-cli accounts import --label work < cookies.json  # one account's cookies JSON via stdin (--overwrite to replace)
 muse-cli accounts import-connector           # import from muse-ai-connector (~/.muse-bridge)
 muse-cli accounts rename work "Work Muse"
-muse-cli accounts remove work --purge        # registry entry, and with --purge its login files
+muse-cli accounts remove work --purge        # any account incl. default (not the last one); --purge deletes its files
 ```
 
-`--browser dedicated` needs no pre-existing browser profile: it opens
-Chrome/Brave/Edge/Chromium on macOS (Firefox elsewhere) with a profile kept
-at `accounts/<id>/browser-profile`, waits up to 10 minutes for the user to
-sign in at muse.ai in that window, then exports. Prefer it when adding an
+`--browser dedicated` needs no pre-existing browser profile and scans
+none: it opens a fresh Chrome/Chromium window (install Google Chrome if
+missing) with a profile kept at `accounts/<id>/browser-profile`, waits up
+to 10 minutes for the user to sign in at muse.ai in that window, then
+exports the cookies over the DevTools protocol. Prefer it when adding an
 account interactively; it cannot read another account's profile by mistake.
 Health is persisted connector-style: an auth refusal (401/403) marks the
 account `signed_out`, a network/gateway failure marks it `unknown` (never a

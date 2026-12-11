@@ -438,9 +438,10 @@ def cmd_auth_export(args):
         profile_dir = os.path.join(
             account_store.account_paths(CONFIG_DIR, acct)["account_dir"],
             "browser-profile")
-        print(f"Opening a browser window to sign in to account '{acct['id']}' "
-              "at muse.ai; finish signing in there and this connects itself "
-              "(waiting up to 10 minutes)...", file=sys.stderr)
+        print(f"Opening Chrome window for account '{acct['id']}' "
+              f"({acct['label']}): sign in at muse.ai in the window that "
+              "opens and this connects itself "
+              "(waiting up to 10 minutes)...", file=sys.stderr, flush=True)
         try:
             jar, source = browsers.dedicated_login(profile_dir)
         except browsers.BrowserCookieError as e:
@@ -555,9 +556,9 @@ def cmd_accounts_add(args):
     try:
         cmd_auth_export(export_args)
     except SystemExit:
-        print(f"account '{acct['id']}' exists but has no login yet; log in at "
-              "muse.ai in a browser profile, then run "
-              f"`muse-cli accounts login {acct['id']}`", file=sys.stderr)
+        print(f"account '{acct['id']}' exists but has no login yet; run "
+              f"`muse-cli accounts login {acct['id']} --browser dedicated` "
+              "to open a sign-in window for it", file=sys.stderr)
         raise
     acct, _ = account_store.get_account(CONFIG_DIR, acct["id"])
     out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
@@ -732,7 +733,9 @@ def cmd_accounts_rename(args):
 def cmd_accounts_remove(args):
     acct = account_store.remove_account(CONFIG_DIR, args.id,
                                         purge=getattr(args, "purge", False))
-    out({"removed": acct["id"], "purged": bool(getattr(args, "purge", False))})
+    _accounts, active = account_store.list_accounts(CONFIG_DIR)
+    out({"removed": acct["id"], "purged": bool(getattr(args, "purge", False)),
+         "active_account": active})
 
 
 def cmd_accounts_import_connector(args):

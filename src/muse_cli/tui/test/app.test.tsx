@@ -107,10 +107,10 @@ describe("App", () => {
     await frame((x) => x.includes("✓ Work: signed in"))
     expect(fake.sent.some((r: any) => r.method === "account_check" && r.params.account_id === "work")).toBe(true)
 
-    // Sign in again (l) opens the dedicated-browser picker for the selected card.
+    // Sign in again (l) opens the Chrome sign-in prompt for the selected card.
     s.mockInput.pressKey("l")
-    await frame((x) => x.includes("Open browser to sign in"))
-    expect(store.get().overlay?.kind).toBe("login_profiles")
+    await frame((x) => x.includes("Open Chrome to sign in"))
+    expect(store.get().overlay?.kind).toBe("confirm")
   })
 
   test("typing and Enter sends, and the reply renders", async () => {
@@ -901,8 +901,8 @@ describe("App", () => {
     await frame((x) => x.includes("On call"))
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
     fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
-    await frame((x) => x.includes("muse.ai login expired") && x.includes("Auto — newest browser login"))
-    expect(store.get().overlay?.kind).toBe("login_profiles")
+    await frame((x) => x.includes("muse.ai login expired") && x.includes("Open Chrome to sign in"))
+    expect(store.get().overlay?.kind).toBe("confirm")
     expect(store.get().voiceCall).toBe("idle")
   })
 
