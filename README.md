@@ -248,7 +248,8 @@ muse-cli tui                                      # the full-screen app (`--demo
 muse-cli chat                                     # plain line-by-line chat
 muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
 muse-cli accounts list                            # every muse.ai account and its sign-in status
-muse-cli accounts add work --profile <profile>    # add an account from a browser profile (`auth profiles` lists them)
+muse-cli accounts add work --browser dedicated    # opens a browser window on work's own profile; sign in there
+muse-cli accounts add work --profile <profile>    # or add from an existing browser profile (`auth profiles` lists them)
 muse-cli --account work status                    # any command, on one account (or MUSE_CLI_ACCOUNT=work)
 muse-cli status --all                             # status of every account, in parallel
 muse-cli accounts check                           # probe every account's sign-in
@@ -329,8 +330,13 @@ dependencies, which takes a few seconds once per release.
   another, and watch both replies land. Background replies and approvals
   badge and toast without stealing focus, approvals from all accounts collect
   in one picker labelled by account, and one account's expired login never
-  blocks the others. Add accounts with **+ Add** in the list, or
-  `muse-cli accounts add <label> --profile <browser-profile>`; each account
+  blocks the others. Add accounts with **+ Add** in the list: the first
+  choice opens a browser window on that account's own dedicated profile
+  (kept under its account dir and reused next time) and connects itself once
+  you finish signing in at muse.ai there — no pre-made browser profile
+  needed, and another account's login can never be picked by mistake. Or
+  pick an existing browser profile, or use
+  `muse-cli accounts add <label> --browser dedicated`; each account
   keeps its own login, token cache, chats and last-open chat under
   `~/.config/muse-cli/accounts/<id>/` (the original login stays as the
   `default` account in the config root).

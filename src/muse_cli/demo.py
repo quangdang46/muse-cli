@@ -751,7 +751,10 @@ class DemoBackend(Backend):
     def save_state(self, st):
         self._state = dict(st)
 
-    def run_login(self):
+    def m_login_profiles(self, p):
+        return {"profiles": []}
+
+    def run_login(self, browser=None, profile=None):
         print("Reading muse.ai cookies from your browser...")
         print("saved 4 muse.ai cookies (demo mode, nothing was written)")
 

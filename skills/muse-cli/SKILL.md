@@ -189,8 +189,10 @@ Never print cookie values from any of them.
 ```bash
 muse-cli accounts list                       # ids, labels, sign-in status, vm ids
 muse-cli auth profiles                       # browser profiles holding a muse.ai login
-muse-cli accounts add work --profile <p>     # save that profile's login as account "work"
-muse-cli accounts login work --profile <p>   # refresh one account's login
+muse-cli accounts add work --browser dedicated  # opens a browser window on work's own profile; user signs in there (waits up to 10 min)
+muse-cli accounts add work --profile <p>     # or save that profile's login as account "work"
+muse-cli accounts login work --browser dedicated  # re-sign-in in the account's dedicated profile
+muse-cli accounts login work --profile <p>   # refresh one account's login from a profile
 muse-cli accounts check                      # probe every account (exit 1 if any is signed out)
 muse-cli accounts use work                   # make it the default account
 muse-cli --account work status               # any command on one account
@@ -201,6 +203,11 @@ muse-cli accounts rename work "Work Muse"
 muse-cli accounts remove work --purge        # registry entry, and with --purge its login files
 ```
 
+`--browser dedicated` needs no pre-existing browser profile: it opens
+Chrome/Brave/Edge/Chromium on macOS (Firefox elsewhere) with a profile kept
+at `accounts/<id>/browser-profile`, waits up to 10 minutes for the user to
+sign in at muse.ai in that window, then exports. Prefer it when adding an
+account interactively; it cannot read another account's profile by mistake.
 Adding an account verifies the exported login's VM against the accounts
 already registered: exporting the same muse.ai account twice is refused and
 the target account's old login is restored. Each account is a distinct

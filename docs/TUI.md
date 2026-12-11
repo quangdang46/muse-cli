@@ -272,7 +272,8 @@ because every account's main chat is `session_id: null`.
 | `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, unread, approvals, thinking |
 | `account_check` | `{"account_id"?}` | sign-in probe for one account |
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
-| `login` | `{"account_id"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success |
+| `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "expires"}]}`; browser profiles holding a muse.ai login (no cookie values, nothing decrypted), for the sign-in picker. Demo mode returns an empty list |
+| `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
 | `sessions` | `{"archived": false}` | `{"sessions": [Session]}`; main chat first, then pinned, then by `updated_at_ms` desc. `archived: true` also lists archived chats |
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message]}`; sets the active chat and saves `chat.json`. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |

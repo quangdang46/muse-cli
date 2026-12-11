@@ -12,6 +12,7 @@ export type FakeOptions = {
   failFirstSend?: boolean
   voiceCallFails?: boolean | "auth"
   voiceStopStale?: boolean
+  loginProfiles?: { browser: string; profile: string; expires?: string | number | null }[]
 }
 
 const now = Date.now()
@@ -44,8 +45,8 @@ export function fakeData() {
 
 export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
   const accounts = [
-    { id: "personal", label: "Personal", status: "signed_in", connection: "online", unread: 2, approvals: 0, thinking: false },
-    { id: "work", label: "Work", status: "signed_in", connection: "online", unread: 1, approvals: 0, thinking: false },
+    { id: "personal", label: "Personal", status: "signed_in", connection: "online", has_cookies: true, unread: 2, approvals: 0, thinking: false },
+    { id: "work", label: "Work", status: "signed_in", connection: "online", has_cookies: true, unread: 1, approvals: 0, thinking: false },
   ]
   const byAccount: Record<string, ReturnType<typeof fakeData>> = { personal: fakeData(), work: fakeData() }
   byAccount.work!.sessions[1] = { ...byAccount.work!.sessions[1]!, session_id: "s-sprint", title: "Sprint board", unread: 1 }
@@ -96,13 +97,21 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         if (!byAccount[id]) {
           byAccount[id] = fakeData()
           approvalsByAccount[id] = []
-          accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", unread: 0, approvals: 0, thinking: false })
+          accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", has_cookies: false, unread: 0, approvals: 0, thinking: false })
         }
         return { account: accounts.find((a) => a.id === id), accounts, active_account_id: accountId }
       }
-      case "login":
+      case "login_profiles":
+        return { profiles: opts.loginProfiles ?? [
+          { browser: "firefox", profile: "personal.default", expires: Date.now() + 30 * 24 * 3600_000 },
+          { browser: "chrome", profile: "Profile 1", expires: Date.now() + 10 * 24 * 3600_000 },
+        ] }
+      case "login": {
         authed = true
+        const row = accounts.find((a) => a.id === acct)
+        if (row) Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
         return { ok: true, log: "saved 4 muse.ai cookies", account_id: acct, accounts, active_account_id: acct }
+      }
       case "sessions":
         return { sessions: data().sessions }
       case "open": {

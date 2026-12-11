@@ -15,6 +15,9 @@ export type Account = {
   active?: boolean
 }
 
+/** A browser profile holding a muse.ai login, for picking which account to connect. */
+export type LoginProfile = { browser: string; profile: string; expires?: string | number | null }
+
 export type Session = {
   account_id?: string
   session_id: string | null
@@ -177,7 +180,8 @@ export type Methods = {
   accounts: [{}, { accounts: Account[]; active_account_id: string }]
   account_check: [A, { id: string; label: string; status: string; vm_id?: string | null; identity?: any; error?: string | null; accounts?: Account[]; active_account_id?: string }]
   account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
-  login: [A, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
+  login: [A & { browser?: string; profile?: string }, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
+  login_profiles: [A, { profiles: LoginProfile[] }]
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
   open: [A & { session_id: string | null; title: string; limit?: number }, { chat: Chat; messages: Message[] }]
   history: [A & { limit?: number; before_seq?: number }, { messages: Message[] }]

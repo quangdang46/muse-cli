@@ -134,6 +134,39 @@ class AccountConfigTest(unittest.TestCase):
             work = next(r for r in rows if r["id"] == "work")
             self.assertEqual((work["status"], work["vm_id"]), ("signed_in", "vm-work"))
 
+    def test_dedicated_export_uses_the_accounts_own_browser_profile(self):
+        jar = [{"name": "hatch_sess", "value": "trading-secret", "domain": ".muse.ai"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "trading")
+            args = argparse.Namespace(browser="dedicated", profile=None,
+                                      account_target="trading")
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli.browsers, "dedicated_login",
+                                 return_value=(jar, "dedicated chrome profile")) as login, \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-trading"}):
+                cli.cmd_auth_export(args)
+            login.assert_called_once_with(
+                os.path.join(tmp, "accounts", "trading", "browser-profile"))
+            with open(os.path.join(tmp, "accounts", "trading", "cookies.txt")) as fh:
+                self.assertIn("hatch_sess\ttrading-secret", fh.read())
+
+    def test_dedicated_timeout_leaves_cookies_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "trading")
+            cookies = os.path.join(tmp, "accounts", "trading", "cookies.txt")
+            with open(cookies, "w") as fh:
+                fh.write("hatch_sess=old")
+            args = argparse.Namespace(browser="dedicated", profile=None,
+                                      account_target="trading")
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli.browsers, "dedicated_login",
+                                 side_effect=cli.browsers.BrowserCookieError("timed out")):
+                with self.assertRaises(SystemExit):
+                    cli.cmd_auth_export(args)
+            with open(cookies) as fh:
+                self.assertEqual(fh.read(), "hatch_sess=old")
+
     def test_export_of_duplicate_login_rolls_back(self):
         jar = [{"name": "hatch_sess", "value": "same-secret", "domain": ".muse.ai"}]
         with tempfile.TemporaryDirectory() as tmp:
@@ -358,6 +391,9 @@ class SupervisorTest(unittest.TestCase):
             pending = sup.dispatch("approvals", {"account_id": "work"})["pending"]
             self.assertEqual(len(pending), 1)
             self.assertEqual(sup.dispatch("approvals", {"account_id": "personal"})["pending"], [])
+            self.assertEqual(
+                sup.dispatch("login_profiles", {"account_id": "work"}),
+                {"profiles": []})
         finally:
             sup.close()
 
