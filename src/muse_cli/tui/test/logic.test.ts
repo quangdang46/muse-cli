@@ -213,6 +213,63 @@ describe("Controller", () => {
     expect(store.get().sessions.data!.length).toBe(3)
   })
 
+  test("new account asks to Connect with a profile picker; expired keeps its title", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+
+    // Adding an account with no cookies yet: "Connect", not "expired",
+    // and a picker whose first row is the dedicated browser window.
+    await ctl.addAccount("Trading")
+    await until(() => store.get().overlay?.kind === "login_profiles")
+    const overlay = store.get().overlay as any
+    expect(overlay.title).toBe("Connect Trading")
+    expect(overlay.accountId).toBe("trading")
+    expect(overlay.profiles.map((p: any) => `${p.browser}/${p.profile}`))
+      .toEqual(["firefox/personal.default", "chrome/Profile 1"])
+    expect(fake.sent.some((r: any) => r.method === "login_profiles" && r.params.account_id === "trading")).toBe(true)
+
+    // Picking a profile sends login with that browser/profile.
+    overlay.pick({ browser: "chrome", profile: "Profile 1" })
+    await until(() => fake.sent.some((r: any) => r.method === "login"))
+    const login = fake.sent.find((r: any) => r.method === "login")
+    expect(login.params).toEqual({ account_id: "trading", browser: "chrome", profile: "Profile 1" })
+    await until(() => store.get().accounts.find((a) => a.id === "trading")!.has_cookies === true)
+
+    // An account that had cookies and lost its login still says "expired".
+    await ctl.askLogin("work")
+    const expired = store.get().overlay as any
+    expect(expired.kind).toBe("login_profiles")
+    expect(expired.title).toBe("Work: muse.ai login expired")
+
+    // Dedicated choice: login request carries browser:"dedicated" only.
+    const mark = fake.sent.length
+    expired.pick({ browser: "dedicated" })
+    await until(() => fake.sent.slice(mark).some((r: any) => r.method === "login"))
+    expect(fake.sent.slice(mark).find((r: any) => r.method === "login").params)
+      .toEqual({ account_id: "work", browser: "dedicated" })
+  })
+
+  test("fresh account auth noise does not toast over the connect prompt", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await ctl.addAccount("Trading")
+    await until(() => store.get().overlay?.kind === "login_profiles")
+    await ctl.switchAccount("personal")
+    const toastsBefore = store.get().toasts.length
+    fake.emitEvent("connection", { account_id: "trading", state: "auth_needed" })
+    fake.emitEvent("log", { account_id: "trading", level: "error",
+      text: "no cookies at ~/.config/muse-cli/accounts/trading/cookies.txt" })
+    await Bun.sleep(30)
+    expect(store.get().toasts.length).toBe(toastsBefore)
+    // But a background account that had cookies expiring still toasts.
+    fake.emitEvent("connection", { account_id: "work", state: "auth_needed" })
+    await until(() => store.get().toasts.some((t) => t.text.includes("Work: sign-in expired")))
+  })
+
   test("openUrl hands only web links to the system opener", () => {
     const ctl = new Controller(new Bridge(createFakeTransport()), new Store())
     const calls: string[][] = []

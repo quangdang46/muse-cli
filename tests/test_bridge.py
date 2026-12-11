@@ -552,7 +552,7 @@ class LoginTest(unittest.TestCase):
     def test_captures_output_and_failure(self):
         b, *_ = make()
 
-        def fail():
+        def fail(browser=None, profile=None):
             print("cookie export failed.", file=sys.stderr)
             sys.exit(1)
         b.run_login = fail
@@ -561,7 +561,7 @@ class LoginTest(unittest.TestCase):
 
     def test_success_reconnects(self):
         b, *_ = make()
-        b.run_login = lambda: print("saved 3 muse.ai cookies")
+        b.run_login = lambda browser=None, profile=None: print("saved 3 muse.ai cookies")
         connects = []
         gw = FakeGW()
         b.connect_fn = lambda cfg: connects.append(1) or gw
@@ -569,6 +569,37 @@ class LoginTest(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertIn("saved 3", res["log"])
         self.assertEqual(len(connects), 1)
+
+
+    def test_login_passes_browser_profile_to_auth_export(self):
+        b, *_ = make()
+        b.account_id = "trading"
+        seen = []
+        with patch.object(bridge.cli, "cmd_auth_export",
+                          side_effect=lambda args: seen.append(args)):
+            b.connect_fn = lambda cfg: FakeGW()
+            res = b.dispatch("login", {"browser": "firefox",
+                                       "profile": "trading.default"})
+            self.assertTrue(res["ok"])
+            # No browser/profile keeps the old auto behaviour.
+            b.dispatch("login", {})
+        self.assertEqual([(a.browser, a.profile, a.account_target) for a in seen],
+                         [("firefox", "trading.default", "trading"),
+                          (None, None, "trading")])
+
+    def test_login_rejects_non_string_browser_or_profile(self):
+        b, *_ = make()
+        for params in ({"browser": 3}, {"profile": ["x"]}, {"profile": ""}):
+            with self.assertRaises(bridge.BadRequest):
+                b.dispatch("login", params)
+
+    def test_login_profiles_lists_browser_profiles(self):
+        b, *_ = make()
+        rows = [{"browser": "firefox", "profile": "trading.default",
+                 "expires": 1794117896.0}]
+        with patch.object(bridge.browsers, "login_profiles", return_value=rows):
+            res = b.dispatch("login_profiles", {"account_id": "trading"})
+        self.assertEqual(res, {"profiles": rows})
 
 
 class StdoutIsolationTest(unittest.TestCase):

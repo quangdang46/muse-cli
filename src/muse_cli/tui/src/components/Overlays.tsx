@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { copyText } from "../clipboard"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
-import type { Approval, ApprovalOption } from "../protocol"
+import type { Approval, ApprovalOption, LoginProfile } from "../protocol"
 import { clock, fuzzyScore, plural, quotePreview, truncate, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
@@ -624,6 +624,73 @@ export function Confirm(props: { title: string; body: string; confirm: string; d
             <span fg={theme.text} bg={theme.raised}>{" esc Cancel "}</span>
           </text>
         </box>
+      </box>
+    </Modal>
+  )
+}
+
+function expiresHint(expires: LoginProfile["expires"]): string {
+  if (expires == null || expires === "") return ""
+  const ms = typeof expires === "number" ? (expires < 1e12 ? expires * 1000 : expires) : Date.parse(expires)
+  if (!Number.isFinite(ms)) return `expires ${expires}`
+  return ms <= Date.now() ? "expired" : `expires ${new Date(ms).toLocaleDateString()}`
+}
+
+/** Pick how this account signs in: its own dedicated browser window first
+ *  (sign in there and the app picks the login up by itself), then browser
+ *  profiles already holding a muse.ai login, then Auto (newest login). */
+export function LoginProfiles(props: {
+  title: string; body: string; accountId: string; profiles: LoginProfile[]
+  pick: (choice: { browser: string; profile?: string } | null) => void
+}) {
+  const { ctl } = useApp()
+  const dims = useTerminalDimensions()
+  const [idx, setIdx] = useState(0)
+  const rows: { label: string; hint: string; choice: { browser: string; profile?: string } | null }[] = [
+    { label: "Open browser to sign in", hint: "own window for this account", choice: { browser: "dedicated" } },
+    ...props.profiles.map((p) => ({
+      label: `${p.browser} — ${p.profile}`, hint: expiresHint(p.expires),
+      choice: { browser: p.browser, profile: p.profile },
+    })),
+    { label: "Auto — newest browser login", hint: "", choice: null },
+  ]
+  const { sel, start, view } = listWindow(rows, idx, dims)
+  const choose = (i: number) => {
+    ctl.setOverlay(null)
+    props.pick(rows[i]?.choice ?? null)
+  }
+  useListKeys(rows.length, sel, setIdx, choose)
+  const w = modalWidth(62, dims)
+  return (
+    <Modal width={62} title={props.title} borderColor={theme.metaBlue} top={8}>
+      <box height={1} />
+      <text fg={theme.text} wrapMode="word">{props.body}</text>
+      <box height={1} />
+      {view.map((r, i) => {
+        const on = start + i === sel
+        return (
+          <box
+            key={`${r.label}-${start + i}`}
+            flexDirection="row"
+            height={1}
+            backgroundColor={on ? theme.selection : undefined}
+            onMouseDown={() => choose(start + i)}
+          >
+            <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
+            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">
+              {truncate(r.label, w - 12 - width(r.hint))}
+            </text>
+            <box flexGrow={1} />
+            <text fg={r.hint === "expired" ? theme.red : theme.textFaint} flexShrink={0}>{r.hint}</text>
+            <text>{" "}</text>
+          </box>
+        )
+      })}
+      <box flexDirection="row" gap={1} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        <Kbd k="↵" label="Sign in" dim />
+        <box flexGrow={1} />
+        <Kbd k="Esc" label="Cancel" dim />
       </box>
     </Modal>
   )

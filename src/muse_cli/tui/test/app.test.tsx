@@ -857,8 +857,8 @@ describe("App", () => {
     await frame((x) => x.includes("On call"))
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
     fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
-    await frame((x) => x.includes("muse.ai login expired"))
-    expect(store.get().overlay?.kind).toBe("confirm")
+    await frame((x) => x.includes("muse.ai login expired") && x.includes("Auto — newest browser login"))
+    expect(store.get().overlay?.kind).toBe("login_profiles")
     expect(store.get().voiceCall).toBe("idle")
   })
 

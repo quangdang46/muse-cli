@@ -404,7 +404,23 @@ def cmd_auth_export(args):
     choice = _str_arg(args, "browser") or "auto"
     profile = _str_arg(args, "profile")
     jar, source = None, "Chrome"
-    if choice != "agent-browser":
+    if choice == "dedicated":
+        # A browser window on this account's own profile (kept under the
+        # account dir, reused next time); the user signs in there and we
+        # export once the login lands. Never reads another account's profile.
+        profile_dir = os.path.join(
+            account_store.account_paths(CONFIG_DIR, acct)["account_dir"],
+            "browser-profile")
+        print(f"Opening a browser window to sign in to account '{acct['id']}' "
+              "at muse.ai; finish signing in there and this connects itself "
+              "(waiting up to 10 minutes)...", file=sys.stderr)
+        try:
+            jar, source = browsers.dedicated_login(profile_dir)
+        except browsers.BrowserCookieError as e:
+            print(f"cookie export failed: {e}", file=sys.stderr)
+            print(f"Left {cookies_file} unchanged.", file=sys.stderr)
+            sys.exit(1)
+    elif choice != "agent-browser":
         print("Reading muse.ai cookies from your browser...", file=sys.stderr)
         try:
             jar, source = browsers.read_cookies(choice, profile=profile)
@@ -1959,9 +1975,11 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--browser", default="auto",
-                   choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"],
+                   choices=["auto", "dedicated", "firefox", *browsers.BROWSERS, "agent-browser"],
                    help="where to read the login (default: auto = Chromium browsers "
-                        "on macOS, then Firefox, then agent-browser)")
+                        "on macOS, then Firefox, then agent-browser; dedicated = open "
+                        "a browser window on this account's own profile and wait "
+                        "for you to sign in there)")
     p.add_argument("--profile", default=None,
                    help="browser profile folder to read (see `auth profiles`); "
                         "use this to export a second account")
@@ -1977,13 +1995,13 @@ def build_parser():
     p = a.add_parser("add", help="add an account and save its browser login")
     p.add_argument("label", help="name for the account, e.g. work")
     p.add_argument("--browser", default="auto",
-                   choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"])
+                   choices=["auto", "dedicated", "firefox", *browsers.BROWSERS, "agent-browser"])
     p.add_argument("--profile", default=None, help="browser profile folder (see `auth profiles`)")
     p.add_argument("--no-login", action="store_true", help="only register the account")
     p.set_defaults(fn=cmd_accounts_add)
     p = a.add_parser("login", help="save a fresh browser login for an account")
     p.add_argument("id"); p.add_argument("--browser", default="auto",
-                   choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"])
+                   choices=["auto", "dedicated", "firefox", *browsers.BROWSERS, "agent-browser"])
     p.add_argument("--profile", default=None, help="browser profile folder (see `auth profiles`)")
     p.set_defaults(fn=cmd_accounts_login)
     p = a.add_parser("check", help="probe sign-in status (all accounts, or one)")

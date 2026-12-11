@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
-import type { Account, Approval, ApprovalOption, Chat, Events, Message, Methods, Task, TaskRun } from "./protocol"
+import type { Account, Approval, ApprovalOption, Chat, Events, LoginProfile, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -31,6 +31,8 @@ export class Controller {
   /** Per-account UI state, swapped in/out on switch; backends stay live. */
   private snapshots = new Map<string, Partial<State>>()
   private generation = 0
+  /** Account whose sign-in prompt is being prepared, to dedupe askLogin calls. */
+  private loginAskFor: string | null = null
   onQuit: () => void = () => {}
 
   /** Every request is scoped to the focused account unless told otherwise. */
@@ -90,7 +92,10 @@ export class Controller {
           })
         }
         if (!this.isFocused(d.account_id)) {
-          if (this.s.phase === "ready" && d.state === "auth_needed") {
+          // A just-added account with no cookies yet isn't "expired"; its
+          // connect prompt covers it, so don't toast over it.
+          const row = this.s.accounts.find((a) => a.id === d.account_id)
+          if (this.s.phase === "ready" && d.state === "auth_needed" && row?.has_cookies !== false) {
             this.toast(`${this.accountLabel(d.account_id)}: sign-in expired`, "error")
           }
           return
@@ -191,9 +196,13 @@ export class Controller {
         }
       }),
       b.on("voice_call", (d) => this.onVoiceCall(d)),
-      b.on("log", (d) => this.toast(
-        this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
-        d.level === "error" ? "error" : "info")),
+      b.on("log", (d) => {
+        const row = this.s.accounts.find((a) => a.id === d.account_id)
+        if (row?.has_cookies === false && /no cookies/i.test(d.text)) return
+        this.toast(
+          this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
+          d.level === "error" ? "error" : "info")
+      }),
       b.on("exit", () => {
         this.resetDictation()
         this.store.set({ phase: "fatal", phaseDetail: "The muse-cli bridge stopped. See ~/.config/muse-cli/tui.log." })
@@ -346,12 +355,23 @@ export class Controller {
     }
   }
 
-  async login(accountId = this.s.activeAccountId) {
+  async login(accountId = this.s.activeAccountId, choice?: { browser?: string; profile?: string }) {
     if (this.s.loginBusy) return
     if (accountId !== this.s.activeAccountId) await this.switchAccount(accountId)
-    this.store.set({ loginBusy: true, phaseDetail: "Reading your muse.ai login from the browser…" })
+    const dedicated = choice?.browser === "dedicated"
+    this.store.set({
+      loginBusy: true,
+      phaseDetail: dedicated
+        ? "Waiting for you to sign in at muse.ai in the browser window that just opened…"
+        : "Reading your muse.ai login from the browser…",
+    })
+    if (dedicated) this.toast("Sign in at muse.ai in the browser window; this account connects itself when you're done.", "info")
     try {
-      const res = await this.bridge.request("login", { account_id: accountId }, 180_000)
+      const res = await this.bridge.request("login", {
+        account_id: accountId,
+        ...(choice?.browser ? { browser: choice.browser } : {}),
+        ...(choice?.profile ? { profile: choice.profile } : {}),
+      }, dedicated ? 660_000 : 180_000)
       this.setAccounts(res.accounts, accountId)
       if (res.ok) {
         this.toast(`Signed in to ${this.accountLabel(accountId)}`, "success")
@@ -368,15 +388,43 @@ export class Controller {
     }
   }
 
-  askLogin(accountId = this.s.activeAccountId) {
-    const label = this.accountLabel(accountId)
-    this.setOverlay({
-      kind: "confirm",
-      title: `${label}: muse.ai login expired`,
-      body: "Read a fresh login from your browser now? Log in at muse.ai first if you signed out there. With several accounts, use the browser profile that holds this account.",
-      confirm: "Sign in",
-      run: () => this.login(accountId),
-    })
+  /** Prompt to (re)connect an account. A brand-new account has no cookies
+   *  yet, so it is "Connect", not "expired"; and the login must come from
+   *  the browser profile holding THIS account, so offer a profile picker
+   *  instead of always reading the newest browser login. */
+  async askLogin(accountId = this.s.activeAccountId) {
+    const overlay = this.s.overlay
+    if (this.loginAskFor === accountId) return
+    if (overlay?.kind === "login_profiles" && overlay.accountId === accountId) return
+    this.loginAskFor = accountId
+    try {
+      const row = this.s.accounts.find((a) => a.id === accountId)
+      const label = this.accountLabel(accountId)
+      const fresh = row?.has_cookies === false
+      const title = fresh ? `Connect ${label}` : `${label}: muse.ai login expired`
+      const body = fresh
+        ? "This account isn't connected yet. Open its own browser window and sign in at muse.ai there — it connects itself when you're done. Or pick a browser profile that already holds this account:"
+        : "Sign in again in this account's own browser window, or pick the browser profile that holds this account:"
+      let profiles: LoginProfile[] = []
+      try {
+        const res = await this.bridge.request("login_profiles", { account_id: accountId }, 30_000)
+        profiles = Array.isArray(res.profiles) ? res.profiles : []
+      } catch {
+        profiles = []
+      }
+      // Don't stomp an overlay the user opened while we were fetching.
+      const now = this.s.overlay
+      if (now && now.kind !== "login_profiles" && now.kind !== "confirm") return
+      // Always the picker: its first row opens a dedicated browser window
+      // for this account (no pre-existing profile needed), then any
+      // browser profiles already holding a login, then Auto.
+      this.setOverlay({
+        kind: "login_profiles", title, body, accountId, profiles,
+        pick: (choice) => void this.login(accountId, choice ?? undefined),
+      })
+    } finally {
+      if (this.loginAskFor === accountId) this.loginAskFor = null
+    }
   }
 
   async refreshSessions() {

@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from . import __version__, accounts as account_store, audio, cli, extras, media
+from . import __version__, accounts as account_store, audio, browsers, cli, extras, media
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
@@ -41,7 +41,7 @@ FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "accounts", "account_check", "account_add", "login", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
@@ -566,8 +566,12 @@ class Backend:
             self.account_label = self.cfg.get("account_label") or self.account_label
         return self.cfg
 
-    def run_login(self):
-        cli.cmd_auth_export(argparse.Namespace(account_target=self.account_id))
+    def run_login(self, browser=None, profile=None):
+        # browser/profile pick the exact browser profile holding this
+        # account's login; None keeps auth export's auto (newest) choice,
+        # which for a second account usually lands on the first account.
+        cli.cmd_auth_export(argparse.Namespace(
+            browser=browser, profile=profile, account_target=self.account_id))
 
     def interval(self, name):
         """Poll cadence; background accounts poll slower, sends stay fast."""
@@ -875,12 +879,21 @@ class Backend:
                     "status": "signed_out", "vm_id": None, "identity": None,
                     "error": str(e)}
 
+    def m_login_profiles(self, p):
+        # Profiles holding a muse.ai login, for the app's picker. Rows carry
+        # no cookie values; nothing is decrypted to list them.
+        return {"profiles": [{"browser": r["browser"], "profile": r["profile"],
+                              "expires": r["expires"]}
+                             for r in browsers.login_profiles()]}
+
     def m_login(self, p):
+        browser = _str(p, "browser", required=False)
+        profile = _str(p, "profile", required=False)
         buf = io.StringIO()
         ok = True
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             try:
-                self.run_login()
+                self.run_login(browser, profile)
             except SystemExit:
                 ok = False
         if ok:

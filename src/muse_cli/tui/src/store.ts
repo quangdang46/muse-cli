@@ -12,6 +12,7 @@ import type {
   MailThread,
   Message,
   Session,
+  LoginProfile,
   Task,
   TaskRun,
 } from "./protocol"
@@ -41,6 +42,7 @@ export type Overlay =
   | { kind: "copy" }
   | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
+  | { kind: "login_profiles"; title: string; body: string; accountId: string; profiles: LoginProfile[]; pick: (choice: { browser: string; profile?: string } | null) => void }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }
   | { kind: "approvals" }
