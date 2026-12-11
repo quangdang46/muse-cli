@@ -5,7 +5,7 @@ import { copyText } from "../clipboard"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Approval, ApprovalOption, LoginProfile } from "../protocol"
-import { clock, fuzzyScore, plural, quotePreview, truncate, width, windowOf } from "../format"
+import { clock, fuzzyScore, plural, quotePreview, truncate, usageBadge, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type DetailBody, type State } from "../store"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
@@ -75,6 +75,15 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
       label: a.id === s.activeAccountId ? `${a.label} (current)` : `Switch to ${a.label}`,
       hint: badges || `Ctrl+${i + 1}`,
       run: () => void ctl.switchAccount(a.id),
+    })
+  })
+  s.accounts.forEach((a) => {
+    const badge = usageBadge(a.usage)
+    cmds.push({
+      id: `usage-${a.id}`, group: "Accounts", icon: "◔",
+      label: `Usage: ${a.label}${badge ? ` — ${badge}` : ""}`,
+      hint: a.usage?.plan ?? (a.usage_error ? "unavailable" : undefined),
+      run: () => void ctl.showUsage(a.id),
     })
   })
   cmds.push({ id: "add-account", group: "Accounts", label: "Add account…",

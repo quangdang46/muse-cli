@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-from . import __version__, accounts as account_store, audio, browsers, cli, extras, media
+from . import __version__, accounts as account_store, audio, browsers, cli, extras, media, usage as usage_store
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
@@ -41,7 +41,7 @@ FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "accounts", "account_check", "account_add", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "account_usage", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
            "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
@@ -857,7 +857,9 @@ class Backend:
 
     def account_row(self):
         state = self.state[0] if self.state else "connecting"
+        cached = usage_store.cached_usage(self.account_id, cli.CONFIG_DIR)
         return {"id": self.account_id, "label": self.account_label,
+                "usage_percent": cached.get("percent_used") if cached else None,
                 "status": {"online": "signed_in", "auth_needed": "signed_out"}.get(state, "unknown"),
                 "connection": state,
                 "connection_detail": self.state[1] if self.state else None,
@@ -879,6 +881,18 @@ class Backend:
                     "status": "signed_out", "vm_id": None, "identity": None,
                     "error": str(e)}
 
+    def m_account_usage(self, p):
+        # Never raises: the app shows the error next to the account instead.
+        row = {"account_id": self.account_id, "label": self.account_label,
+               "usage": None, "error": None}
+        try:
+            cookies = load_cookies(self.config()["cookies_file"])
+            row["usage"] = usage_store.fetch_account_usage(
+                self.account_id, cookies, cli.CONFIG_DIR)
+        except Exception as e:
+            row["error"] = str(e)
+        return row
+
     def m_login_profiles(self, p):
         # Profiles holding a muse.ai login, for the app's picker. Rows carry
         # no cookie values; nothing is decrypted to list them.
@@ -897,6 +911,7 @@ class Backend:
             except SystemExit:
                 ok = False
         if ok:
+            usage_store.clear_usage_cache(self.account_id)
             if self.voice is not None:
                 self.voice.stop()
             self.voice_gateway.close()

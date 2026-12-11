@@ -394,6 +394,16 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(
                 sup.dispatch("login_profiles", {"account_id": "work"}),
                 {"profiles": []})
+            usage = {aid: sup.dispatch("account_usage", {"account_id": aid})
+                     for aid in ("personal", "work", "research")}
+            self.assertEqual(usage["personal"]["usage"]["percent_used"], 28)
+            self.assertIsNone(usage["work"]["usage"]["percent_used"])
+            self.assertEqual(usage["work"]["usage"]["state"], "UNLIMITED")
+            self.assertEqual(usage["research"]["usage"]["percent_used"], 86)
+            self.assertTrue(all(u["error"] is None for u in usage.values()))
+            rows = {r["id"]: r for r in sup.dispatch("accounts", {})["accounts"]}
+            self.assertEqual(rows["research"]["usage_percent"], 86)
+            self.assertIsNone(rows["work"]["usage_percent"])
         finally:
             sup.close()
 

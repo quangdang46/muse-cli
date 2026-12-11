@@ -69,6 +69,15 @@ describe("App", () => {
     expect(f).toContain("online")
   })
 
+  test("account usage badges show percent and unlimited", async () => {
+    const { frame } = await mount(144)
+    const f = await frame((x) => x.includes("Accounts") && x.includes("28%") && x.includes("∞"))
+    expect(f).toContain("Personal")
+    expect(f).toContain("Work")
+    // Focused account gets a plan/reset subline in the sidebar.
+    expect(f).toContain("Plus")
+  })
+
   test("typing and Enter sends, and the reply renders", async () => {
     const { setup: s, frame, fake } = await mount()
     await frame((x) => x.includes("Message your Muse"))

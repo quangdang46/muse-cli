@@ -1,5 +1,6 @@
 import { TextAttributes } from "@opentui/core"
 import { useApp, useS, useTick } from "../context"
+import { usageBadge, usageLevel } from "../format"
 import { VIEWS } from "../store"
 import { theme } from "../theme"
 import { GradientText } from "./common"
@@ -23,6 +24,10 @@ export function Header(props: { width: number; divider: boolean }) {
   const connLabel = { online: "online", connecting: "connecting", offline: "offline", auth_needed: "sign in" }[conn]
   const connColor = { online: theme.green, connecting: theme.yellow, offline: theme.red, auth_needed: theme.yellow }[conn]
   const labels = props.width >= 62 + connLabel.length + (unread > 0 ? 6 : 0) + (demo ? 5 : 0)
+  const usage = usageBadge(account?.usage)
+  const level = usageLevel(account?.usage)
+  const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
+  const showUsage = !!usage && props.width >= 96
 
   return (
     <box height={props.divider ? 2 : 1} width="100%" flexDirection="row" alignItems="center" backgroundColor={theme.surface} paddingX={2} flexShrink={0} border={props.divider ? ["bottom"] : []} borderColor={theme.divider}>
@@ -32,6 +37,11 @@ export function Header(props: { width: number; divider: boolean }) {
         {accounts.length > 1 && account && !minimal ? (
           <box onMouseDown={() => ctl.store.set({ sidebarPeek: true, focus: "sidebar" })}>
             <text fg={theme.link} selectable={false}>{` · ${account.label}`}</text>
+          </box>
+        ) : null}
+        {showUsage && account ? (
+          <box onMouseDown={() => void ctl.showUsage(account.id)}>
+            <text fg={usageColor} selectable={false}>{` · ${usage}`}</text>
           </box>
         ) : null}
       </box>

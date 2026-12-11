@@ -253,6 +253,7 @@ muse-cli accounts add work --profile <profile>    # or add from an existing brow
 muse-cli --account work status                    # any command, on one account (or MUSE_CLI_ACCOUNT=work)
 muse-cli status --all                             # status of every account, in parallel
 muse-cli accounts check                           # probe every account's sign-in
+muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
@@ -467,6 +468,7 @@ src/muse_cli/
   bridge.py          JSON-lines bridge the app talks to muse.ai through
   dictation.py       microphone capture and the Voyager ASR WebSocket
   accounts.py        account registry: several muse.ai logins side by side
+  usage.py           per-account plan usage/quota via the web app server action
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)

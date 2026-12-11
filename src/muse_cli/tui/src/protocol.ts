@@ -1,5 +1,22 @@
 export type Chat = { session_id: string | null; title: string; account_id?: string }
 
+/** Plan quota for one account; percent_used null means unlimited. */
+export type AccountUsage = {
+  plan?: string | null
+  plan_code?: string | null
+  is_paid?: boolean | null
+  state?: string | null
+  percent_used?: number | null
+  /** Epoch seconds when the quota period resets. */
+  resets_at?: number | null
+  quota_status?: string | null
+  period_label?: string | null
+  extra_tokens_total?: number | null
+  extra_tokens_balance?: number | null
+  extra_tokens_left_label?: string | null
+  checked_at?: number | null
+}
+
 export type Account = {
   id: string
   label: string
@@ -13,6 +30,8 @@ export type Account = {
   approvals?: number
   thinking?: boolean
   active?: boolean
+  usage?: AccountUsage | null
+  usage_error?: string | null
 }
 
 /** A browser profile holding a muse.ai login, for picking which account to connect. */
@@ -180,6 +199,7 @@ export type Methods = {
   accounts: [{}, { accounts: Account[]; active_account_id: string }]
   account_check: [A, { id: string; label: string; status: string; vm_id?: string | null; identity?: any; error?: string | null; accounts?: Account[]; active_account_id?: string }]
   account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
+  account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
   login: [A & { browser?: string; profile?: string }, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
   login_profiles: [A, { profiles: LoginProfile[] }]
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
