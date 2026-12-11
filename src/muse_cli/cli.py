@@ -742,6 +742,107 @@ def cmd_accounts_import_connector(args):
     out(rows)
 
 
+def _clean_imported_cookies(payload):
+    """Connector-format cookies from stdin, filtered to a usable muse.ai jar.
+
+    Accepts a bare array or {"cookies": [...]}. Only unexpired muse.ai
+    cookies survive; values are never echoed in errors.
+    """
+    if isinstance(payload, dict):
+        payload = payload.get("cookies")
+    if not isinstance(payload, list):
+        raise account_store.AccountError(
+            "invalid cookies JSON on stdin: expected an array of "
+            "{name, value, domain, path, secure, expires} objects, "
+            "or an object with a \"cookies\" array")
+    now = time.time()
+    jar = {}
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        name, value = entry.get("name"), entry.get("value")
+        domain = str(entry.get("domain") or "").strip().lower()
+        path = entry.get("path") or "/"
+        expires = entry.get("expires") or 0
+        if not isinstance(name, str) or not name \
+                or not isinstance(value, str) or not value \
+                or domain.lstrip(".") != "muse.ai" \
+                or not isinstance(path, str) or not path.startswith("/") \
+                or isinstance(expires, bool) \
+                or not isinstance(expires, (int, float)):
+            continue
+        # A tab or newline would corrupt the Netscape jar line.
+        if any(ch in name + value + domain + path for ch in "\t\r\n"):
+            continue
+        if expires and expires <= now:
+            continue
+        cookie = {"name": name, "value": value, "domain": domain,
+                  "path": path, "secure": bool(entry.get("secure")),
+                  "expires": int(expires)}
+        jar[(name, domain, path)] = cookie
+    jar = list(jar.values())
+    if not any(c["name"] == "hatch_sess" for c in jar):
+        raise account_store.AccountError(
+            "no valid hatch_sess cookie for muse.ai in the imported JSON; "
+            "nothing was imported")
+    return jar
+
+
+def cmd_accounts_import(args):
+    """Import one account's cookies from stdin (connector sync format).
+
+    The mirror image is deliberately missing: cookies are a login, so
+    muse-cli never prints them back out.
+    """
+    label = str(getattr(args, "label", "") or "").strip()
+    if not label:
+        raise account_store.AccountError("account label is required (--label)")
+    if sys.stdin.isatty():
+        raise account_store.AccountError(
+            "expected a cookies JSON array on stdin, e.g. "
+            "`musebridge accounts export <id> | muse-cli accounts import --label work`")
+    try:
+        payload = json.loads(sys.stdin.read())
+    except ValueError:
+        raise account_store.AccountError(
+            "invalid cookies JSON on stdin: expected an array of "
+            "{name, value, domain, path, secure, expires} objects, "
+            "or an object with a \"cookies\" array") from None
+    # Validate everything before registering anything, so a bad payload
+    # never leaves a junk account behind.
+    jar = _clean_imported_cookies(payload)
+    overwrite = bool(getattr(args, "overwrite", False))
+    accounts, _active = account_store.list_accounts(CONFIG_DIR)
+    acct = next((a for a in accounts
+                 if a["id"] == account_store.slugify(label)), None)
+    created = acct is None
+    if acct is None:
+        acct = account_store.add_account(CONFIG_DIR, label)
+    cookies_file = account_store.account_paths(CONFIG_DIR, acct)["cookies_file"]
+    if not created and not overwrite and os.path.isfile(cookies_file) \
+            and os.path.getsize(cookies_file) > 0:
+        raise account_store.AccountError(
+            f"account '{acct['id']}' already has a login; "
+            "pass --overwrite to replace its cookies")
+    try:
+        account_store.write_cookie_jar(cookies_file, jar)
+        usage_store.clear_usage_cache(acct["id"])
+        _drop_tokens(account_store.account_paths(CONFIG_DIR, acct)["tokens_file"])
+        print(f"imported {len(jar)} muse.ai cookies for account '{acct['id']}'",
+              file=sys.stderr)
+        # Same duplicate guard as auth export: a login that already belongs
+        # to another account is rolled back, not registered twice.
+        _verify_exported_login(acct, cookies_file)
+    except BaseException:
+        if created:
+            account_store.remove_account(CONFIG_DIR, acct["id"], purge=True)
+        raise
+    acct, _ = account_store.get_account(CONFIG_DIR, acct["id"])
+    row = _account_row(acct, account_store.list_accounts(CONFIG_DIR)[1])
+    row["imported"] = len(jar)
+    out(row)
+
+
 def cmd_accounts_refresh(args):
     acct, _ = account_store.get_account(CONFIG_DIR, args.id)
     # Keep stdout machine-readable: export's "saved ..." line is a notice.
@@ -2254,6 +2355,16 @@ def build_parser():
     p.add_argument("id")
     p.add_argument("--purge", action="store_true", help="also delete its saved login files")
     p.set_defaults(fn=cmd_accounts_remove)
+    p = a.add_parser("import", help="import one account's cookies JSON from stdin",
+                     description="Read a muse-ai-connector cookies JSON array "
+                                 "(or {\"cookies\": [...]}) from stdin and save it as "
+                                 "an account. Only unexpired muse.ai cookies are "
+                                 "kept and a valid hatch_sess is required. Cookie "
+                                 "values are never printed.")
+    p.add_argument("--label", required=True, help="name for the account, e.g. work")
+    p.add_argument("--overwrite", action="store_true",
+                   help="replace the cookies of the existing account with this label")
+    p.set_defaults(fn=cmd_accounts_import)
     p = a.add_parser("import-connector", help="import accounts from muse-ai-connector")
     p.add_argument("--from", dest="from_dir", default="~/.muse-bridge")
     p.add_argument("--overwrite", action="store_true",

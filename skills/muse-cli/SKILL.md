@@ -201,6 +201,7 @@ muse-cli accounts use work                   # make it the default account
 muse-cli --account work status               # any command on one account
 MUSE_CLI_ACCOUNT=work muse-cli threads       # same, via the environment
 muse-cli status --all                        # every account's status, in parallel
+muse-cli accounts import --label work < cookies.json  # one account's cookies JSON via stdin (--overwrite to replace)
 muse-cli accounts import-connector           # import from muse-ai-connector (~/.muse-bridge)
 muse-cli accounts rename work "Work Muse"
 muse-cli accounts remove work --purge        # registry entry, and with --purge its login files
