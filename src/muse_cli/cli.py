@@ -18,6 +18,7 @@ import shutil
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 
 from . import __version__, accounts as account_store, browsers, usage as usage_store
@@ -1687,12 +1688,40 @@ def cmd_seen(args):
         gw.close()
 
 
+CHAT_TITLE_LIMIT = 120   # server rejects longer session titles (400)
+
+
+def chat_title(title, limit=CHAT_TITLE_LIMIT):
+    """A session title the server accepts: at most `limit` characters.
+
+    Titles often come from a long first message. Cut at a word boundary
+    when one is near, never inside a combining/ZWJ emoji sequence, and
+    mark the cut with an ellipsis inside the limit.
+    """
+    title = " ".join(str(title or "").split())
+    if len(title) <= limit:
+        return title
+    cut = title[:limit - 1]
+    space = cut.rfind(" ")
+    if space >= limit // 2:
+        cut = cut[:space]
+    # Do not end inside an emoji/combining sequence.
+    while cut and (unicodedata.combining(cut[-1])
+                   or cut[-1] in "\u200d\ufe0f"
+                   or (len(title) > len(cut)
+                       and (unicodedata.combining(title[len(cut)])
+                            or title[len(cut)] in "\u200d\ufe0f"))):
+        cut = cut[:-1]
+    return cut.rstrip(" ,;:.-") + "\u2026"
+
+
 def start_session(gw, title=None):
     res = gw.call_json("session.start",
                        body={"method": "/api/session/start",
                              "params": {"origin": "fresh", "lifecycle": "persistent"}})
     # The server ignores a title on start, so name the chat afterwards.
     sid = res.get("session_id") or res.get("id")
+    title = chat_title(title) if title else None
     if title and sid:
         # The chat already exists, so a failed rename must not hide its id.
         try:
@@ -1714,7 +1743,7 @@ def cmd_session_start(args):
 
 def session_op(gw, kind, session_id, title=None):
     if kind == "rename":
-        body = {"session_id": session_id, "title": title}
+        body = {"session_id": session_id, "title": chat_title(title)}
     else:
         body = {"method": f"/api/session/{kind}", "session_id": session_id}
     return gw.call_json(f"session.{kind}", body=body)

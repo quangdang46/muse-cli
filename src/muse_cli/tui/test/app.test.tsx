@@ -78,6 +78,29 @@ describe("App", () => {
     expect(f).toContain("Plus")
   })
 
+  test("sidebar hints account actions; ↑ selects an account, x removes it", async () => {
+    const { setup: s, frame, store } = await mount(144, 44)
+    const f = await frame((x) => x.includes("Accounts") && x.includes("Work"))
+    expect(f).toContain("/accounts · x remove · r rename")
+
+    // Tab into the sidebar, ↑ past the first chat lands on the last account.
+    s.mockInput.pressTab()
+    await Bun.sleep(60)
+    s.mockInput.pressArrow("up")
+    await frame((x) => x.includes("›") && x.includes("x Remove"))
+    expect(store.get().sidebarAccountIndex).toBe(1)
+    s.mockInput.pressKey("x")
+    await frame((x) => x.includes("Remove Work?"))
+    expect(store.get().overlay?.kind).toBe("confirm")
+    s.mockInput.pressEscape()
+    await Bun.sleep(60)
+    // r on the selected account opens its rename prompt.
+    s.mockInput.pressKey("r")
+    await frame((x) => x.includes("Rename Work"))
+    const overlay = store.get().overlay
+    if (overlay?.kind === "prompt") expect(overlay.target).toBe("work")
+  })
+
   test("accounts overview shows cards with meter, expiry warning and actions", async () => {
     const { setup: s, frame, store, ctl, fake } = await mount(144, 44)
     await frame((x) => x.includes("Accounts") && x.includes("28%"))

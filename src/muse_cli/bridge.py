@@ -1008,6 +1008,11 @@ class Backend:
                 self.run_login(browser, profile)
             except SystemExit:
                 ok = False
+            except Exception as e:
+                # A sign-in failure must reach the TUI log/toast with its
+                # reason, never vanish as a silent no-op.
+                ok = False
+                buf.write(f"sign-in failed: {e}\n")
         if ok:
             usage_store.clear_usage_cache(self.account_id)
             if self.voice is not None:
@@ -1107,7 +1112,7 @@ class Backend:
         if op not in SESSION_OPS:
             raise BadRequest(f"'op' must be one of {', '.join(SESSION_OPS)}")
         sid = _str(p, "session_id")
-        title = _str(p, "title") if op == "rename" else None
+        title = cli.chat_title(_str(p, "title")) if op == "rename" else None
         res = cli.session_op(self.gw(), op, sid, title)
         if op in ("archive", "delete"):
             self.chat_gone(sid)

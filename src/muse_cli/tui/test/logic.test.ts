@@ -4,6 +4,7 @@ import { Controller, countUnread } from "../src/controller"
 import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
+import { HELP, paletteCommands } from "../src/components/Overlays"
 import { Store, mergeMessages } from "../src/store"
 import { createFakeTransport } from "./fake"
 
@@ -214,6 +215,52 @@ describe("Controller", () => {
     expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work"])
     expect(store.get().toasts.some((t) => t.text.includes("usage service"))).toBe(false)
     expect(usageDetail(store.get().accounts[0]!)).toContain("unavailable")
+  })
+
+  test("remove/rename account are discoverable: palette, slash, help", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+
+    // Palette lists remove + rename for every account, wired to the same flows.
+    const cmds = paletteCommands(ctl, store.get())
+    const labels = cmds.map((c) => c.label)
+    expect(labels).toContain("Remove account: Work")
+    expect(labels).toContain("Rename account: Work")
+    expect(labels).toContain("Remove account: Personal")
+    cmds.find((c) => c.id === "remove-account-work")!.run()
+    let overlay = store.get().overlay
+    expect(overlay?.kind).toBe("confirm")
+    if (overlay?.kind === "confirm") {
+      expect(overlay.title).toBe("Remove Work?")
+      expect(overlay.danger).toBe(true)
+    }
+    cmds.find((c) => c.id === "rename-account-work")!.run()
+    overlay = store.get().overlay
+    expect(overlay?.kind).toBe("prompt")
+    if (overlay?.kind === "prompt") {
+      expect(overlay.action).toBe("rename_account")
+      expect(overlay.target).toBe("work")
+    }
+
+    // Slash commands resolve by label, id and number; bare = focused account.
+    expect(ctl.runSlash("/remove-account Work")).toBe(true)
+    overlay = store.get().overlay
+    if (overlay?.kind === "confirm") expect(overlay.title).toBe("Remove Work?")
+    expect(ctl.runSlash("/rename-account 2")).toBe(true)
+    overlay = store.get().overlay
+    if (overlay?.kind === "prompt") expect(overlay.target).toBe("work")
+    expect(ctl.runSlash("/remove-account nope")).toBe(true)
+    expect(store.get().toasts.some((t) => t.text.includes('No account "nope"'))).toBe(true)
+
+    // Help spells out where account actions live (and that right-click is the terminal's).
+    const help = HELP.flatMap(([, rows]) => rows.map(([k, d]) => `${k} ${d}`)).join("\n")
+    expect(help).toContain("/accounts")
+    expect(help).toContain("x remove")
+    expect(help).toContain("r rename")
+    expect(help).toContain("right-click")
+    expect(help).toContain("terminal")
   })
 
   test("accounts overview: check, rename, sign-in again, remove with notices", async () => {

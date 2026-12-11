@@ -201,8 +201,10 @@ export class Controller {
       }),
       b.on("voice_call", (d) => this.onVoiceCall(d)),
       b.on("log", (d) => {
-        const row = this.s.accounts.find((a) => a.id === d.account_id)
-        if (row?.has_cookies === false && /no cookies/i.test(d.text)) return
+        // A never-connected account's "no cookies" log is covered by its
+        // Connect prompt; row.has_cookies can be stale/unknown when this
+        // arrives, so suppress by message, not by row state.
+        if (/no cookies at /i.test(d.text)) return
         this.toast(
           this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
           d.level === "error" ? "error" : "info")
@@ -365,6 +367,36 @@ export class Controller {
     }
   }
 
+  /** Resolve a slash/palette account argument: number, id, label, or the focused account. */
+  findAccount(arg?: string) {
+    const rows = this.s.accounts
+    const clean = (arg ?? "").trim()
+    if (!clean) return rows.find((a) => a.id === this.s.activeAccountId) ?? rows[0]
+    return rows[Number(clean) - 1] ??
+      rows.find((a) => a.id === clean || a.label.toLowerCase() === clean.toLowerCase())
+  }
+
+  promptRenameAccount(accountId: string) {
+    const a = this.s.accounts.find((x) => x.id === accountId)
+    if (!a) return
+    this.setOverlay({ kind: "prompt", title: `Rename ${a.label}`, placeholder: "New label",
+      initial: a.label, action: "rename_account", target: a.id })
+  }
+
+  confirmRemoveAccount(accountId: string, purge = false) {
+    const a = this.s.accounts.find((x) => x.id === accountId)
+    if (!a) return
+    this.setOverlay({
+      kind: "confirm", danger: true,
+      title: `Remove ${a.label}?`,
+      body: purge
+        ? "This removes the account and purges its saved login, browser profile and local state. The muse.ai account itself is untouched."
+        : "This removes the account from muse-cli but keeps its saved login on disk, so re-adding it later reconnects without signing in again.",
+      confirm: purge ? "Remove + purge" : "Remove",
+      run: () => void this.removeAccount(a.id, purge),
+    })
+  }
+
   async renameAccount(accountId: string, label: string): Promise<AccountNotice> {
     const clean = label.trim()
     const before = this.accountLabel(accountId)
@@ -422,6 +454,7 @@ export class Controller {
       }
     })
     this.setAccounts(accounts, activeId)
+    this.store.set({ sidebarAccountIndex: null })
     const notice = this.accountNotice("ok",
       `✓ Removed "${label}"${purge ? " and purged its saved login" : " (saved login kept on disk)"}`)
     const next = activeId && activeId !== accountId ? activeId : this.s.accounts[0]?.id
@@ -439,7 +472,7 @@ export class Controller {
       identity: s.identity, chat: s.chat, sessions: s.sessions, messages: s.messages,
       draft: s.draft, thinkingSince: s.thinkingSince, awaiting: s.awaiting,
       pending: s.pending, quote: s.quote, unread: s.unread, view: s.view,
-      sidebarIndex: s.sidebarIndex, feed: s.feed, goals: s.goals, ideas: s.ideas,
+      sidebarIndex: s.sidebarIndex, sidebarAccountIndex: s.sidebarAccountIndex, feed: s.feed, goals: s.goals, ideas: s.ideas,
       tasks: s.tasks, mail: s.mail, mailThread: s.mailThread, files: s.files,
       selected: s.selected,
     }
@@ -461,7 +494,7 @@ export class Controller {
         chat: { session_id: null, title: "main chat" }, sessions: { status: "idle" },
         messages: [], draft: null, thinkingSince: null, awaiting: false,
         pending: [], quote: null, unread: row?.unread ?? 0, view: "chat" as View,
-        sidebarIndex: 0, feed: { status: "idle" }, goals: { status: "idle" },
+        sidebarIndex: 0, sidebarAccountIndex: null, feed: { status: "idle" }, goals: { status: "idle" },
         ideas: { status: "idle" }, tasks: { status: "idle" }, mail: { status: "idle" },
         mailThread: { status: "idle" }, files: { status: "idle" },
         selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0 },
@@ -958,6 +991,18 @@ export class Controller {
       case "accounts":
         this.openAccountsOverview()
         return true
+      case "remove-account": {
+        const target = this.findAccount(arg)
+        if (target) this.confirmRemoveAccount(target.id)
+        else this.toast(`No account "${arg}". Accounts: ${this.s.accounts.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`)
+        return true
+      }
+      case "rename-account": {
+        const target = this.findAccount(arg)
+        if (target) this.promptRenameAccount(target.id)
+        else this.toast(`No account "${arg}". Accounts: ${this.s.accounts.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`)
+        return true
+      }
       case "account": {
         const rows = this.s.accounts
         const target = rows[Number(arg) - 1] ??
