@@ -13,6 +13,9 @@ export type FakeOptions = {
   voiceCallFails?: boolean | "auth"
   voiceStopStale?: boolean
   loginProfiles?: { browser: string; profile: string; expires?: string | number | null }[]
+  /** account_usage answers by account id; null usage + error simulates failure. */
+  usage?: Record<string, { usage: any; error: string | null }>
+  usageFails?: boolean
 }
 
 const now = Date.now()
@@ -100,6 +103,28 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", has_cookies: false, unread: 0, approvals: 0, thinking: false })
         }
         return { account: accounts.find((a) => a.id === id), accounts, active_account_id: accountId }
+      }
+      case "account_usage": {
+        if (opts.usageFails) return { account_id: acct, label: acct, usage: null, error: "usage service unavailable" }
+        const resets = Math.floor(Date.now() / 1000) + 3 * 24 * 3600
+        const byId: Record<string, any> = opts.usage ?? {
+          personal: { usage: { plan: "Plus", plan_code: "plus", is_paid: true, state: "active",
+            percent_used: 28, resets_at: resets, quota_status: "ok", period_label: "this week",
+            extra_tokens_total: 100000, extra_tokens_balance: 42000,
+            extra_tokens_left_label: "42k extra tokens left", checked_at: Math.floor(Date.now() / 1000) }, error: null },
+          work: { usage: { plan: "Team", plan_code: "team", is_paid: true, state: "active",
+            percent_used: null, resets_at: null, quota_status: "unlimited", period_label: null,
+            extra_tokens_total: null, extra_tokens_balance: null,
+            extra_tokens_left_label: null, checked_at: Math.floor(Date.now() / 1000) }, error: null },
+          research: { usage: { plan: "Plus", plan_code: "plus", is_paid: true, state: "active",
+            percent_used: 86, resets_at: resets, quota_status: "ok", period_label: "this week",
+            extra_tokens_total: null, extra_tokens_balance: null,
+            extra_tokens_left_label: null, checked_at: Math.floor(Date.now() / 1000) }, error: null },
+        }
+        const row = byId[acct]
+        return row
+          ? { account_id: acct, label: accounts.find((a) => a.id === acct)?.label ?? acct, ...row }
+          : { account_id: acct, label: acct, usage: null, error: "not connected" }
       }
       case "login_profiles":
         return { profiles: opts.loginProfiles ?? [

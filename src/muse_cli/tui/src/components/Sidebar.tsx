@@ -1,7 +1,7 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useEffect, useRef } from "react"
 import { useApp, useNow, useS, useTick } from "../context"
-import { ago, truncate, truncateTitle, width } from "../format"
+import { ago, truncate, truncateTitle, usageBadge, usageLevel, usageSummary, width } from "../format"
 import { theme } from "../theme"
 import { Kbd, spinner } from "./common"
 
@@ -73,21 +73,37 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
               a.approvals ? `⚠${a.approvals}` : "",
               a.unread ? String(a.unread > 99 ? "99+" : a.unread) : "",
             ].filter(Boolean).join(" ")
+            const usage = usageBadge(a.usage)
+            const level = usageLevel(a.usage)
+            const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
+            const summary = on ? usageSummary(a.usage) : ""
+            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 6)
             return (
-              <box key={a.id} flexDirection="row" height={1} flexShrink={0}
-                backgroundColor={on ? theme.card : undefined}
-                {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
-                onMouseDown={() => void ctl.switchAccount(a.id)}>
-                <text width={titleInset - (picker ? 0 : 1)} flexShrink={0} selectable={false} wrapMode="none">
-                  <span fg={dot}>●</span><span>{picker ? "  " : " "}</span>
-                </text>
-                <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
-                  selectable={false} wrapMode="none" maxWidth={Math.max(6, contentWidth - titleInset - width(badges) - 6)}>
-                  {truncate(a.label, Math.max(6, contentWidth - titleInset - width(badges) - 6))}
-                </text>
-                <box flexGrow={1} />
-                {badges ? <text fg={a.approvals ? theme.yellow : theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
-                <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
+              <box key={a.id} flexDirection="column" flexShrink={0} backgroundColor={on ? theme.card : undefined}>
+                <box flexDirection="row" height={1} flexShrink={0}
+                  {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
+                  onMouseDown={() => void ctl.switchAccount(a.id)}>
+                  <text width={titleInset - (picker ? 0 : 1)} flexShrink={0} selectable={false} wrapMode="none">
+                    <span fg={dot}>●</span><span>{picker ? "  " : " "}</span>
+                  </text>
+                  <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
+                    selectable={false} wrapMode="none" maxWidth={labelWidth}>
+                    {truncate(a.label, labelWidth)}
+                  </text>
+                  <box flexGrow={1} />
+                  {usage ? <text fg={usageColor} attributes={level === "warn" || level === "crit" ? TextAttributes.BOLD : 0} selectable={false} marginRight={1}>{usage}</text> : null}
+                  {badges ? <text fg={a.approvals ? theme.yellow : theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
+                  <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
+                </box>
+                {summary ? (
+                  <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)}
+                    {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: theme.link })}
+                    onMouseDown={() => void ctl.showUsage(a.id)}>
+                    <text fg={theme.textFaint} selectable={false} wrapMode="none">
+                      {truncate(summary, Math.max(6, contentWidth - titleInset - 2))}
+                    </text>
+                  </box>
+                ) : null}
               </box>
             )
           })}

@@ -754,6 +754,38 @@ class DemoBackend(Backend):
     def m_login_profiles(self, p):
         return {"profiles": []}
 
+    def m_account_usage(self, p):
+        from datetime import datetime, timezone
+        checked = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        usage = {
+            "personal": {"plan": "Muse Free", "plan_code": "HATCH_FREE",
+                         "is_paid": False, "state": "METERED", "percent_used": 28,
+                         "resets_at": 1794082412, "quota_status": "SUFFICIENT",
+                         "period_label": "Weekly limit resets on Nov 7",
+                         "extra_tokens_total": 40000000,
+                         "extra_tokens_balance": 40000000,
+                         "extra_tokens_left_label": "0% used (1B tokens left)"},
+            "work": {"plan": "Muse Pro", "plan_code": "PRO", "is_paid": True,
+                     "state": "UNLIMITED", "percent_used": None, "resets_at": None,
+                     "quota_status": "UNLIMITED", "period_label": "Unlimited plan",
+                     "extra_tokens_total": 0, "extra_tokens_balance": 0,
+                     "extra_tokens_left_label": None},
+            "research": {"plan": "Muse Free", "plan_code": "HATCH_FREE",
+                         "is_paid": False, "state": "METERED", "percent_used": 86,
+                         "resets_at": 1794082412, "quota_status": "LOW",
+                         "period_label": "Weekly limit resets on Nov 7",
+                         "extra_tokens_total": 40000000,
+                         "extra_tokens_balance": 4000000,
+                         "extra_tokens_left_label": "90% used"},
+        }[self.world.variant]
+        return {"account_id": self.account_id, "label": self.account_label,
+                "usage": {**usage, "checked_at": checked}, "error": None}
+
+    def account_row(self):
+        row = super().account_row()
+        row["usage_percent"] = self.m_account_usage({})["usage"]["percent_used"]
+        return row
+
     def run_login(self, browser=None, profile=None):
         print("Reading muse.ai cookies from your browser...")
         print("saved 4 muse.ai cookies (demo mode, nothing was written)")

@@ -1,4 +1,4 @@
-import type { Message } from "./protocol"
+import type { Account, AccountUsage, Message } from "./protocol"
 
 const graphemes = new Intl.Segmenter()
 
@@ -234,4 +234,56 @@ export function sortTasks<T extends { enabled?: boolean; next_run?: string | nul
     .map((t, i) => ({ t, i }))
     .sort((a, b) => next(a.t) - next(b.t) || a.i - b.i)
     .map((x) => x.t)
+}
+
+/** "28%" for a quota badge, "∞" when unlimited, "" when unknown. */
+export function usageBadge(usage?: AccountUsage | null): string {
+  if (!usage) return ""
+  if (usage.percent_used === null || usage.percent_used === undefined) return "∞"
+  return `${Math.round(usage.percent_used)}%`
+}
+
+export function usageLevel(usage?: AccountUsage | null): "ok" | "warn" | "crit" | "unlimited" | "unknown" {
+  if (!usage) return "unknown"
+  const pct = usage.percent_used
+  if (pct === null || pct === undefined) return "unlimited"
+  if (pct >= 95) return "crit"
+  if (pct >= 80) return "warn"
+  return "ok"
+}
+
+/** One-line plan/reset summary under the focused account, "" when unknown. */
+export function usageSummary(usage?: AccountUsage | null): string {
+  if (!usage) return ""
+  const parts: string[] = []
+  if (usage.plan) parts.push(usage.plan)
+  if (usage.percent_used === null || usage.percent_used === undefined) parts.push("unlimited")
+  else if (usage.period_label) parts.push(`${Math.round(usage.percent_used)}% ${usage.period_label}`)
+  if (usage.resets_at) parts.push(`resets ${dayLabel(usage.resets_at * 1000)}`)
+  return parts.join(" · ")
+}
+
+/** Markdown body for the per-account usage detail overlay. */
+export function usageDetail(account: Account): string {
+  const u = account.usage
+  if (!u) {
+    return account.usage_error
+      ? `Usage is unavailable for **${account.label}** right now.\n\n${account.usage_error}`
+      : `Usage for **${account.label}** hasn't loaded yet.`
+  }
+  const lines: string[] = []
+  if (u.plan) lines.push(`**Plan:** ${u.plan}${u.is_paid === false ? " (free)" : ""}`)
+  if (u.percent_used === null || u.percent_used === undefined) lines.push("**Quota:** unlimited")
+  else lines.push(`**Quota used:** ${Math.round(u.percent_used)}%${u.period_label ? ` (${u.period_label})` : ""}`)
+  if (u.quota_status) lines.push(`**Status:** ${u.quota_status}`)
+  if (u.resets_at) {
+    const d = new Date(u.resets_at * 1000)
+    lines.push(`**Resets:** ${dayLabel(u.resets_at * 1000)}, ${clock(u.resets_at * 1000)} (${d.toLocaleDateString()})`)
+  }
+  if (u.extra_tokens_left_label) lines.push(`**Extra tokens:** ${u.extra_tokens_left_label}`)
+  else if (u.extra_tokens_balance !== null && u.extra_tokens_balance !== undefined) {
+    lines.push(`**Extra tokens:** ${u.extra_tokens_balance.toLocaleString()}${u.extra_tokens_total ? ` of ${u.extra_tokens_total.toLocaleString()}` : ""} left`)
+  }
+  if (account.usage_error) lines.push(`\n_Last refresh failed: ${account.usage_error}_`)
+  return lines.join("\n\n") || `No usage details for **${account.label}**.`
 }

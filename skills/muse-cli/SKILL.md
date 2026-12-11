@@ -194,6 +194,7 @@ muse-cli accounts add work --profile <p>     # or save that profile's login as a
 muse-cli accounts login work --browser dedicated  # re-sign-in in the account's dedicated profile
 muse-cli accounts login work --profile <p>   # refresh one account's login from a profile
 muse-cli accounts check                      # probe every account (exit 1 if any is signed out)
+muse-cli accounts usage                      # plan usage/quota per account (exit 1 if any row errors)
 muse-cli accounts use work                   # make it the default account
 muse-cli --account work status               # any command on one account
 MUSE_CLI_ACCOUNT=work muse-cli threads       # same, via the environment

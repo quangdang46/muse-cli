@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, countUnread } from "../src/controller"
-import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, truncateTitle, when, zone } from "../src/format"
+import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
 import { Store, mergeMessages } from "../src/store"
@@ -174,6 +174,46 @@ describe("Controller", () => {
     expect(ctl.runSlash("/account 1")).toBe(true)
     await until(() => store.get().activeAccountId === "personal")
     await until(() => store.get().messages.some((m) => m.seq === 13))
+  })
+
+  test("usage loads per account, refreshes on switch, errors stay quiet", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    const row = (id: string) => store.get().accounts.find((a) => a.id === id)!
+    await until(() => row("personal").usage?.percent_used === 28 && row("work").usage !== undefined)
+    expect(row("work").usage?.percent_used).toBeNull()
+    expect(usageBadge(row("personal").usage)).toBe("28%")
+    expect(usageBadge(row("work").usage)).toBe("∞")
+    expect(usageLevel({ percent_used: 86 })).toBe("warn")
+    expect(usageLevel({ percent_used: 97 })).toBe("crit")
+    expect(usageDetail(row("personal"))).toContain("42k extra tokens left")
+
+    const before = fake.sent.filter((r: any) => r.method === "account_usage" && r.params.account_id === "work").length
+    await ctl.switchAccount("work")
+    await until(() => fake.sent.filter((r: any) => r.method === "account_usage" && r.params.account_id === "work").length > before)
+    await until(() => row("work").usage?.plan === "Team")
+
+    await ctl.showUsage("personal")
+    const overlay = store.get().overlay
+    expect(overlay?.kind).toBe("detail")
+    if (overlay?.kind === "detail") {
+      expect(overlay.title).toBe("Personal usage")
+      expect(String(overlay.body)).toContain("28%")
+    }
+  })
+
+  test("usage failure does not break the UI or toast", async () => {
+    const fake = createFakeTransport({ usageFails: true })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await until(() => store.get().accounts.every((a) => a.usage_error === "usage service unavailable"))
+    expect(store.get().phase).toBe("ready")
+    expect(store.get().accounts.map((a) => a.id)).toEqual(["personal", "work"])
+    expect(store.get().toasts.some((t) => t.text.includes("usage service"))).toBe(false)
+    expect(usageDetail(store.get().accounts[0]!)).toContain("unavailable")
   })
 
   test("connection events keep sign-in status; login while ready force-reconnects", async () => {

@@ -1,5 +1,5 @@
 import { Bridge, BridgeError } from "./bridge"
-import { sortTasks } from "./format"
+import { sortTasks, usageDetail } from "./format"
 import type { Account, Approval, ApprovalOption, Chat, Events, LoginProfile, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
@@ -33,6 +33,8 @@ export class Controller {
   private generation = 0
   /** Account whose sign-in prompt is being prepared, to dedupe askLogin calls. */
   private loginAskFor: string | null = null
+  private usageTimer?: ReturnType<typeof setInterval>
+  private usagePending = new Set<string>()
   onQuit: () => void = () => {}
 
   /** Every request is scoped to the focused account unless told otherwise. */
@@ -262,6 +264,8 @@ export class Controller {
       this.store.set({ phase: "ready" })
       this.refreshSessions()
       void this.refreshAccounts()
+      void this.refreshUsage()
+      this.startUsageTimer()
       if (res.auth_error) this.askLogin(active)
       else if (res.connection_error) this.toast(res.connection_error, "error")
     } catch (e) {
@@ -280,6 +284,48 @@ export class Controller {
     } catch {
       // Badges are best-effort; events keep them current.
     }
+  }
+
+  /** Fetch plan quota for every account in parallel and merge it into the
+   *  account rows. Usage is best-effort: failures land in usage_error for
+   *  the detail view, never a toast, and never clear a known badge. */
+  async refreshUsage(accountIds?: string[]) {
+    const ids = (accountIds ?? this.s.accounts.map((a) => a.id))
+      .filter((id) => id && !this.usagePending.has(id))
+    await Promise.all(ids.map(async (id) => {
+      this.usagePending.add(id)
+      try {
+        const res = await this.bridge.request("account_usage", { account_id: id }, 30_000)
+        this.patchAccount(id, res.usage
+          ? { usage: res.usage, usage_error: res.error ?? null }
+          : { usage_error: res.error ?? "usage unavailable" })
+      } catch (e) {
+        this.patchAccount(id, { usage_error: errText(e) })
+      } finally {
+        this.usagePending.delete(id)
+      }
+    }))
+  }
+
+  private startUsageTimer() {
+    if (this.usageTimer) return
+    this.usageTimer = setInterval(() => {
+      if (this.s.phase === "ready") void this.refreshUsage()
+    }, 5 * 60_000)
+    ;(this.usageTimer as any)?.unref?.()
+  }
+
+  /** Detail overlay with one account's plan, quota, reset and extra tokens. */
+  async showUsage(accountId = this.s.activeAccountId) {
+    await this.refreshUsage([accountId])
+    const account = this.s.accounts.find((a) => a.id === accountId)
+    if (!account) return
+    this.setOverlay({
+      kind: "detail",
+      title: `${account.label} usage`,
+      subtitle: account.usage?.plan ?? undefined,
+      body: usageDetail(account),
+    })
   }
 
   private snapshot(): Partial<State> {
@@ -336,6 +382,8 @@ export class Controller {
       this.patchAccount(accountId, { unread: this.s.unread })
       this.refreshSessions()
       void this.refreshAccounts()
+      void this.refreshUsage()
+      this.startUsageTimer()
       if (res.auth_error) this.askLogin(accountId)
     } catch (e) {
       if (gen !== this.generation) return
@@ -378,6 +426,7 @@ export class Controller {
         this.store.set({ loginBusy: false, overlay: null })
         if (this.s.phase !== "ready") await this.boot(accountId)
         else await this.switchAccount(accountId, { force: true })
+        void this.refreshUsage()
       } else {
         const last = res.log.trim().split("\n").filter(Boolean).slice(0, 3).join(" ")
         this.store.set({ loginBusy: false, phaseDetail: last || "Could not read a muse.ai login." })
@@ -988,6 +1037,7 @@ export class Controller {
 
   dispose() {
     clearTimeout(this.dictationTimer)
+    clearInterval(this.usageTimer)
     for (const u of this.unsubs) u()
   }
 }

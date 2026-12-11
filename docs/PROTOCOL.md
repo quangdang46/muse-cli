@@ -507,3 +507,25 @@ connections on one machine exchange a sine tone in both directions, which
 exercises ICE, the DTLS handshake, SRTP and the Opus encoder and decoder. The
 Cosmos SDP test carries that audio over a local TCP relay and verifies the
 stream closes on hang-up. Those tests skip when the extra is not installed.
+
+## Plan usage (the `fetchSubscriptionAction` server action)
+
+Usage/quota is not a gateway method; the web app reads it with a Next.js
+server action. `POST https://muse.ai/` with the account's cookies,
+`Accept: text/x-component`, `Content-Type: text/plain;charset=UTF-8`,
+`Next-Action: <action id>`, body `[{"includeAgreement":true}]`. The reply
+is RSC text; the payload is the `N:{...}` line whose JSON has `success`
+and `subscription` (`tier`, `usage.state` `METERED`/`UNLIMITED`,
+`usage.percentUsed` — null means unlimited — `usage.resetsAt` epoch
+seconds, `usage.quotaStatus`, `statusSubtitle`, `topupTotal`/
+`topupBalance`/`topupRowValueLabel`). 401/403 means the login was refused.
+
+The action id is a content hash and rotates when the web bundle changes:
+a stale id answers 409 (or a 200 with no readable payload). Recovery,
+ported from muse-ai-connector's `bridge/usage.mjs`: try the remembered id
+(`~/.config/muse-cli/cache/usage-action.json`), then the built-in id, then
+discover the current one by scanning the page's JS chunks (following lazy
+`static/chunks/...` references up to 3 hops, `?dpl=` suffix except for
+`static/immutable/chunks/...`) for
+`createServerReference)("<hash>",...,"fetchSubscriptionAction")`, and
+remember whichever id worked. Results are cached 5 minutes per account.

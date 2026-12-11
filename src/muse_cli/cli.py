@@ -19,7 +19,7 @@ import tempfile
 import time
 import urllib.parse
 
-from . import __version__, accounts as account_store, browsers
+from . import __version__, accounts as account_store, browsers, usage as usage_store
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
                       fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
@@ -454,6 +454,7 @@ def cmd_auth_export(args):
         print(f"Left {cookies_file} unchanged.", file=sys.stderr)
         sys.exit(1)
     account_store.write_cookie_jar(cookies_file, jar)
+    usage_store.clear_usage_cache(acct["id"])
     _drop_tokens(account_store.account_paths(CONFIG_DIR, acct)["tokens_file"])
     print(f"saved {len(jar)} muse.ai cookies to {cookies_file}"
           + (f" (from {source})" if source != "Chrome" else "")
@@ -578,6 +579,45 @@ def cmd_accounts_check(args):
             rows = list(pool.map(_check_account, accounts))
     out(rows)
     if any(r["status"] != "signed_in" for r in rows):
+        sys.exit(1)
+
+
+def _usage_row(acct):
+    row = {"id": acct["id"], "label": acct["label"],
+           "status": acct.get("status") or "unknown", "usage": None, "error": None}
+    cookies_file = account_store.account_paths(CONFIG_DIR, acct)["cookies_file"]
+    if acct["id"] == "default" and COOKIES_FILE != os.path.join(CONFIG_DIR, "cookies.txt"):
+        cookies_file = COOKIES_FILE
+    try:
+        cookies = load_cookies(cookies_file)
+    except OSError:
+        row["status"] = "signed_out"
+        row["error"] = f"no cookies at {cookies_file}; run `muse-cli accounts login {acct['id']}`"
+        return row
+    try:
+        row["usage"] = usage_store.fetch_account_usage(acct["id"], cookies, CONFIG_DIR)
+        row["status"] = "signed_in"
+    except AuthError as e:
+        row["status"] = "signed_out"
+        row["error"] = str(e)
+    except Exception as e:
+        row["error"] = f"{type(e).__name__}: {e}" if not isinstance(
+            e, usage_store.UsageUnavailable) else str(e)
+    return row
+
+
+def cmd_accounts_usage(args):
+    accounts, _active = account_store.list_accounts(CONFIG_DIR)
+    if getattr(args, "id", None):
+        accounts = [account_store.get_account(CONFIG_DIR, args.id)[0]]
+    if len(accounts) == 1:
+        rows = [_usage_row(accounts[0])]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            rows = list(pool.map(_usage_row, accounts))
+    out(rows)
+    if any(r["error"] for r in rows):
         sys.exit(1)
 
 
@@ -2007,6 +2047,9 @@ def build_parser():
     p = a.add_parser("check", help="probe sign-in status (all accounts, or one)")
     p.add_argument("id", nargs="?", default=None)
     p.set_defaults(fn=cmd_accounts_check)
+    p = a.add_parser("usage", help="plan usage/quota (all accounts, or one)")
+    p.add_argument("id", nargs="?", default=None)
+    p.set_defaults(fn=cmd_accounts_usage)
     p = a.add_parser("use", help="make an account the default")
     p.add_argument("id"); p.set_defaults(fn=cmd_accounts_use)
     p = a.add_parser("rename", help="rename an account")
