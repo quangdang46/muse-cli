@@ -344,7 +344,7 @@ DEDICATED_POLL = 1.0
 DEDICATED_STARTUP = 30    # seconds for Chrome + DevTools to come up at all
 
 
-def _dedicated_log(message):
+def _sign_in_log(kind, message):
     """Progress to the real stderr, bypassing the bridge's capture buffer.
 
     The bridge captures cmd_auth_export output to return in the login
@@ -354,10 +354,14 @@ def _dedicated_log(message):
     """
     try:
         fh = sys.__stderr__ or sys.stderr
-        fh.write(f"dedicated sign-in: {message}\n")
+        fh.write(f"{kind} sign-in: {message}\n")
         fh.flush()
     except Exception:
         pass
+
+
+def _dedicated_log(message):
+    _sign_in_log("dedicated", message)
 
 
 def _app_paths(app, exe):
@@ -654,9 +658,11 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
 
     Startup failures (Chrome exits at once, DevTools never comes up)
     fail within seconds with Chrome's own stderr, never as ten silent
-    minutes. On macOS a direct exec that exits before DevTools appears
-    is retried once through LaunchServices (`open -na`), which starts a
-    genuinely new instance when Chrome is already running.
+    minutes. On macOS LaunchServices (`open -na`) goes first: a direct
+    exec is forwarded into the already-running Chrome and exits without
+    opening a window, while `open -na` starts a genuinely new instance.
+    Direct exec is only the fallback if `open -na` never brings DevTools
+    up.
     """
     if timeout is None:
         timeout = float(os.environ.get("MUSE_CLI_LOGIN_TIMEOUT")
@@ -668,8 +674,31 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
     startup_timeout = min(startup_timeout, timeout)
     name, exe = _dedicated_browser()
     _dedicated_log(f"browser={name} exe={exe} profile={profile_dir}")
-    via_open = False
-    proc = _launch_dedicated(name, exe, profile_dir, launch)
+    # macOS first choice is `open -na` (see docstring); everywhere else,
+    # and for a bare executable with no .app bundle, exec directly.
+    via_open = sys.platform == "darwin" and ".app/" in exe
+    tried_direct = not via_open
+
+    def attempt(open_first):
+        proc = _launch_dedicated(name, exe, profile_dir, launch,
+                                 via_open=open_first)
+        if open_first:
+            # `open` itself exits at once; the Chrome it started is
+            # tracked through DevTools and closed via Browser.close.
+            _close_browser(proc)
+            proc = _OpenProc()
+        return proc
+
+    try:
+        proc = attempt(via_open)
+    except BrowserCookieError as e:
+        if not via_open:
+            raise
+        _dedicated_log(f"open -na launch failed ({e}); "
+                       "falling back to direct exec")
+        via_open = False
+        tried_direct = True
+        proc = attempt(False)
     started = clock()
     deadline = started + timeout
     cdp = None
@@ -699,23 +728,6 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
                     return jar, f"dedicated {name} profile"
             exited = proc.poll()
             if exited is not None and cdp is None:
-                # Exited before DevTools ever appeared: on macOS this is
-                # singleton forwarding into the already-running Chrome.
-                if (not via_open and sys.platform == "darwin"
-                        and ".app/" in exe):
-                    _dedicated_log(
-                        f"direct launch exited ({exited}) before DevTools; "
-                        "retrying via open -na")
-                    _close_browser(proc)
-                    via_open = True
-                    proc = _launch_dedicated(name, exe, profile_dir, launch,
-                                             via_open=True)
-                    # `open` itself exits at once; the Chrome it started
-                    # is tracked through DevTools, closed via Browser.close.
-                    _close_browser(proc)
-                    proc = _OpenProc()
-                    started = clock()
-                    continue
                 raise BrowserCookieError(
                     "the sign-in Chrome window was closed before sign-in "
                     f"finished (browser exited with code {exited}); "
@@ -729,6 +741,23 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
                     "nothing was saved."
                     + _chrome_log_tail(profile_dir))
             if cdp is None and clock() - started >= startup_timeout:
+                if via_open and not tried_direct and clock() < deadline:
+                    _dedicated_log(
+                        f"open -na brought no DevTools endpoint within "
+                        f"{int(startup_timeout)}s; falling back to "
+                        "direct exec")
+                    via_open = False
+                    tried_direct = True
+                    try:
+                        proc = attempt(False)
+                    except BrowserCookieError as e:
+                        raise BrowserCookieError(
+                            f"{name} did not open a DevTools endpoint "
+                            f"within {int(startup_timeout)}s via open -na, "
+                            f"and direct exec failed too: {e}"
+                            + _chrome_log_tail(profile_dir)) from None
+                    started = clock()
+                    continue
                 raise BrowserCookieError(
                     f"{name} did not open a DevTools endpoint within "
                     f"{int(startup_timeout)}s, so no sign-in window could "
@@ -748,6 +777,117 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
                 cdp.browser_close()
             cdp.close()
         _close_browser(proc)
+
+
+# -- default-browser sign-in fallback ----------------------------------------
+# When the dedicated Chrome window will not open, the user can still sign
+# in in their ordinary browser: open muse.ai there with the OS opener,
+# then poll the newest readable login until hatch_sess appears or changes.
+# The baseline matters: without it, a login that was already sitting in
+# the default browser (often another account) would be exported before
+# the user had a chance to switch accounts in the window that opened.
+
+DEFAULT_POLL = 3.0   # read_cookies may decrypt; do not hammer it
+
+
+def _default_browser_argv(platform=None):
+    """OS opener argv for LOGIN_URL in the user's default browser."""
+    platform = sys.platform if platform is None else platform
+    if platform == "darwin":
+        return ["open", LOGIN_URL]
+    if platform == "win32":
+        # Empty title first: `start` treats a quoted first arg as title.
+        return ["cmd", "/c", "start", "", LOGIN_URL]
+    return ["xdg-open", LOGIN_URL]
+
+
+def _sess_fingerprint(jar):
+    """Identity of the valid hatch_sess in jar, without keeping its value
+    around for logging. (hash, expires) or None."""
+    now = time.time()
+    for cookie in jar or []:
+        if cookie.get("name") != "hatch_sess" or not cookie.get("value"):
+            continue
+        expires = float(cookie.get("expires") or 0)
+        if expires and expires <= now:
+            continue
+        digest = hashlib.sha256(cookie["value"].encode()).hexdigest()
+        return digest, expires
+    return None
+
+
+def default_browser_login(timeout=None, poll=DEFAULT_POLL, run=None,
+                          read=None, sleep=time.sleep,
+                          clock=time.monotonic):
+    """Open muse.ai in the default browser; wait for the login to land.
+
+    Returns (jar, source) like read_cookies. Polls read_cookies("auto")
+    (the newest readable muse.ai login) until a valid hatch_sess appears
+    or changes from the one present before the browser opened, so an
+    already-signed-in other account is not exported by mistake. The
+    caller still runs the duplicate-VM check before keeping the jar.
+    """
+    if timeout is None:
+        timeout = float(os.environ.get("MUSE_CLI_LOGIN_TIMEOUT")
+                        or DEDICATED_TIMEOUT)
+    read = read_cookies if read is None else read
+    run = subprocess.run if run is None else run
+
+    def log(message):
+        _sign_in_log("default-browser", message)
+
+    baseline = None
+    try:
+        jar, source = read("auto")
+        baseline = _sess_fingerprint(jar)
+        if baseline:
+            log(f"a muse.ai login already exists in {source}; waiting "
+                "for it to change (sign in to the other account, or "
+                "sign out and back in)")
+    except BrowserCookieError as e:
+        log(f"no readable muse.ai login yet ({e})")
+    argv = _default_browser_argv()
+    log(f"opening {LOGIN_URL} in the default browser argv={argv!r}; "
+        f"if no window appears, copy {LOGIN_URL} into your browser "
+        "and sign in there")
+    try:
+        result = run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise BrowserCookieError(
+            f"could not open the default browser ({e}); copy "
+            f"{LOGIN_URL} into your browser, sign in, then run "
+            "`muse-cli auth export`") from None
+    if getattr(result, "returncode", 0):
+        why = (getattr(result, "stderr", "") or "").strip()
+        raise BrowserCookieError(
+            f"opening the default browser failed (exit "
+            f"{result.returncode}{': ' + why if why else ''}); copy "
+            f"{LOGIN_URL} into your browser, sign in, then run "
+            "`muse-cli auth export`")
+    log("browser opened; waiting for sign-in")
+    deadline = clock() + timeout
+    last_error = None
+    while True:
+        try:
+            jar, source = read("auto")
+            fingerprint = _sess_fingerprint(jar)
+            if fingerprint and fingerprint != baseline:
+                log(f"sign-in detected in {source}; exporting cookies")
+                return jar, f"default browser ({source})"
+            last_error = None
+        except BrowserCookieError as e:
+            if str(e) != last_error:
+                log(f"no sign-in yet ({e})")
+                last_error = str(e)
+        if clock() >= deadline:
+            raise BrowserCookieError(
+                f"timed out after {int(timeout)}s waiting for sign-in "
+                f"at {LOGIN_URL} in the default browser; nothing was "
+                "saved. Sign in there (switch accounts if another one "
+                "is already signed in), then try again, or run "
+                "`muse-cli auth export` to import the login that is "
+                "already in your browser")
+        sleep(poll)
 
 
 def read_dedicated_profile(profile_dir, timeout=30, poll=DEDICATED_POLL,

@@ -9,6 +9,17 @@ export function approvalExpired(a: Approval, now = Date.now()) {
   return a.expires_at_ms !== null && a.expires_at_ms > 0 && a.expires_at_ms <= now
 }
 
+/** The useful part of a failed sign-in log: the lines that say what broke,
+ *  not a generic "log in and try again" tail. */
+export function loginFailureDetail(log: string): string {
+  const lines = log.split("\n").map((l) => l.trim()).filter(Boolean)
+  const telling = lines.filter((l) =>
+    /error|fail|chrome|chromium|browser|cookie|timeout|timed out|closed|not found|no such|denied|exit|refused|lock/i.test(l) &&
+    !/^sign-in failed\.? log in at muse\.ai/i.test(l))
+  const picked = (telling.length ? telling : lines).slice(-3)
+  return picked.join(" ") || "Could not read a muse.ai login."
+}
+
 export function sameApprovalOption(a: ApprovalOption, b: ApprovalOption) {
   return a.kind === b.kind && (a.scope ?? null) === (b.scope ?? null)
 }
@@ -84,7 +95,10 @@ export class Controller {
   private wire() {
     const b = this.bridge
     this.unsubs.push(
-      b.on("ready", (d) => this.store.set({ version: d.version, demo: d.demo })),
+      b.on("ready", (d) => this.store.set({
+        version: d.version, demo: d.demo,
+        ...(d.bridge_path ? { bridgePath: d.bridge_path } : {}),
+      })),
       b.on("connection", (d) => {
         if (d.account_id) {
           this.patchAccount(d.account_id, {
@@ -241,6 +255,14 @@ export class Controller {
     })
   }
 
+  /** Record build identity from a connect/ping result, when reported. */
+  private noteBuild(res: { version?: string; bridge_path?: string }) {
+    const patch: Partial<State> = {}
+    if (res.version) patch.version = res.version
+    if (res.bridge_path) patch.bridgePath = res.bridge_path
+    if (Object.keys(patch).length) this.store.set(patch)
+  }
+
   toast(text: string, level: Toast["level"] = "info") {
     const id = this.toastId++
     this.store.set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, level, at: Date.now() }] }))
@@ -252,6 +274,7 @@ export class Controller {
     try {
       const res = await this.bridge.request("connect",
         { account_id: accountId ?? (this.s.activeAccountId || undefined) }, 90_000)
+      this.noteBuild(res)
       const active = res.active_account_id ?? res.account_id ?? accountId ?? this.s.activeAccountId
       this.setAccounts(res.accounts, active)
       this.store.set({
@@ -389,11 +412,14 @@ export class Controller {
     this.setOverlay({
       kind: "confirm", danger: true,
       title: `Remove ${a.label}?`,
-      body: purge
-        ? "This removes the account and purges its saved login, browser profile and local state. The muse.ai account itself is untouched."
-        : "This removes the account from muse-cli but keeps its saved login on disk, so re-adding it later reconnects without signing in again.",
+      body: `"${a.label}" leaves muse-cli either way; the muse.ai account itself is untouched. ` +
+        "Remove keeps its saved login on disk, so re-adding it later reconnects without signing in again. " +
+        "Remove + purge also deletes the saved login, browser profile and local state.",
       confirm: purge ? "Remove + purge" : "Remove",
       run: () => void this.removeAccount(a.id, purge),
+      alt: purge
+        ? { label: "Remove, keep login", run: () => void this.removeAccount(a.id, false) }
+        : { label: "Remove + purge", run: () => void this.removeAccount(a.id, true) },
     })
   }
 
@@ -511,6 +537,7 @@ export class Controller {
     try {
       const res = await this.bridge.request("connect", { account_id: accountId }, 90_000)
       if (gen !== this.generation) return
+      this.noteBuild(res)
       this.setAccounts(res.accounts, accountId)
       this.store.set({
         vmId: res.vm_id ?? this.s.vmId, identity: res.identity ?? this.s.identity,
@@ -582,6 +609,7 @@ export class Controller {
   async login(accountId = this.s.activeAccountId, choice?: { browser?: string; profile?: string }) {
     if (this.s.loginBusy) return
     const dedicated = choice?.browser === "dedicated"
+    const fallback = choice?.browser === "default"
     // Feedback first, before any switching: choosing "Open browser to
     // sign in" used to wait for a full account switch + connect before
     // the bridge was even asked to open the browser, which read as
@@ -590,11 +618,15 @@ export class Controller {
       loginBusy: true, overlay: null,
       phaseDetail: dedicated
         ? "Opening Chrome to sign in at muse.ai…"
-        : "Reading your muse.ai login from the browser…",
+        : fallback
+          ? "Opening muse.ai in your default browser…"
+          : "Reading your muse.ai login from the browser…",
     })
     this.toast(dedicated
       ? `Opening Chrome for ${this.accountLabel(accountId)} — sign in at muse.ai there and this account connects itself.`
-      : `Reading the muse.ai login for ${this.accountLabel(accountId)}…`, "info")
+      : fallback
+        ? `Opening muse.ai in your default browser for ${this.accountLabel(accountId)} — sign in there, then come back here.`
+        : `Reading the muse.ai login for ${this.accountLabel(accountId)}…`, "info")
     try {
       if (accountId !== this.s.activeAccountId) {
         await this.switchAccount(accountId, { skipConnect: true })
@@ -603,7 +635,7 @@ export class Controller {
         account_id: accountId,
         ...(choice?.browser ? { browser: choice.browser } : {}),
         ...(choice?.profile ? { profile: choice.profile } : {}),
-      }, dedicated ? 660_000 : 180_000)
+      }, dedicated || fallback ? 660_000 : 180_000)
       this.setAccounts(res.accounts, accountId)
       if (res.ok) {
         this.toast(`Signed in to ${this.accountLabel(accountId)}`, "success")
@@ -612,8 +644,7 @@ export class Controller {
         else await this.switchAccount(accountId, { force: true })
         void this.refreshUsage()
       } else {
-        const lines = res.log.trim().split("\n").filter(Boolean)
-        const detail = lines.slice(-3).join(" ") || "Could not read a muse.ai login."
+        const detail = loginFailureDetail(res.log)
         this.store.set({ loginBusy: false, phaseDetail: detail })
         this.toast(`Sign-in failed for ${this.accountLabel(accountId)}: ${detail}`, "error")
         // Back to the connect prompt so retrying is one keypress away.
@@ -626,26 +657,26 @@ export class Controller {
     }
   }
 
-  /** Prompt to (re)connect an account. One action only: open a fresh
-   *  Chrome window with this account's own profile and sign in there.
-   *  No browser-profile scanning/picking — that was slow, could hang,
-   *  and could export another account's login. A brand-new account has
-   *  no cookies yet, so it is "Connect", not "expired". */
+  /** Prompt to (re)connect an account: a fresh Chrome window with this
+   *  account's own profile first, with a default-browser fallback and a
+   *  copyable sign-in URL when Chrome won't open. No browser-profile
+   *  scanning/picking — that was slow, could hang, and could export
+   *  another account's login. A brand-new account has no cookies yet,
+   *  so it is "Connect", not "expired". */
   askLogin(accountId = this.s.activeAccountId) {
     const row = this.s.accounts.find((a) => a.id === accountId)
     const label = this.accountLabel(accountId)
     const fresh = row?.has_cookies === false
     const title = fresh ? `Connect ${label}` : `${label}: muse.ai login expired`
     const overlay = this.s.overlay
-    if (overlay?.kind === "confirm" && overlay.title === title) return
+    if (overlay?.kind === "login" && overlay.title === title) return
     this.setOverlay({
-      kind: "confirm",
+      kind: "login",
+      accountId,
       title,
       body: fresh
-        ? "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account connects itself when you're done."
-        : "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account reconnects itself when you're done.",
-      confirm: "Open Chrome to sign in",
-      run: () => void this.login(accountId, { browser: "dedicated" }),
+        ? "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account connects itself when you're done. If Chrome doesn't open, use your default browser or copy the sign-in URL."
+        : "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account reconnects itself when you're done. If Chrome doesn't open, use your default browser or copy the sign-in URL.",
     })
   }
 

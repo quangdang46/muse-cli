@@ -9,7 +9,7 @@ import { theme } from "./theme"
 import { Kbd } from "./components/common"
 import { Composer, type ComposerHandle } from "./components/Composer"
 import { Header } from "./components/Header"
-import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, Palette, Prompt, QuoteMode, Toasts, AccountsOverview } from "./components/Overlays"
+import { ApprovalBar, Approvals, Confirm, CopyMode, Detail, Help, LoginPrompt, Palette, Prompt, QuoteMode, Toasts, AccountsOverview } from "./components/Overlays"
 import { MAIL_SPLIT, PANEL_HINTS, Panel, feedDetail, feedMeta, goalDetail, ideaDetail, panelItems, runDetail, taskName } from "./components/Panels"
 import { SIDEBAR_WIDTH, Sidebar } from "./components/Sidebar"
 import { Splash } from "./components/Splash"
@@ -96,6 +96,8 @@ function Overlay() {
       return <Prompt {...overlay} />
     case "confirm":
       return <Confirm {...overlay} />
+    case "login":
+      return <LoginPrompt {...overlay} />
     case "accounts":
       return <AccountsOverview {...overlay} />
     case "detail":

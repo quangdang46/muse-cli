@@ -619,13 +619,18 @@ export function Prompt(props: { title: string; placeholder: string; initial: str
   )
 }
 
-export function Confirm(props: { title: string; body: string; confirm: string; danger?: boolean; run: () => void }) {
+export function Confirm(props: { title: string; body: string; confirm: string; danger?: boolean; run: () => void;
+                                alt?: { label: string; run: () => void } }) {
   const { ctl } = useApp()
   useKeyboard((key) => {
     if (key.name === "return" || key.name === "y") {
       key.preventDefault()
       ctl.setOverlay(null)
       props.run()
+    } else if (key.name === "p" && props.alt) {
+      key.preventDefault()
+      ctl.setOverlay(null)
+      props.alt.run()
     } else if (key.name === "n") {
       ctl.setOverlay(null)
     }
@@ -644,11 +649,70 @@ export function Confirm(props: { title: string; body: string; confirm: string; d
             <span fg={theme.bg} bg={color}>{` ↵ ${props.confirm} `}</span>
           </text>
         </box>
+        {props.alt ? (
+          <box onMouseDown={() => (ctl.setOverlay(null), props.alt!.run())}>
+            <text>
+              <span fg={theme.red} bg={theme.raised}>{` p ${props.alt.label} `}</span>
+            </text>
+          </box>
+        ) : null}
         <box onMouseDown={() => ctl.setOverlay(null)}>
           <text>
             <span fg={theme.text} bg={theme.raised}>{" esc Cancel "}</span>
           </text>
         </box>
+      </box>
+    </Modal>
+  )
+}
+
+export const SIGN_IN_URL = "https://muse.ai/"
+
+/** Connect/sign-in dialog: dedicated Chrome first, default-browser and
+ *  copy-the-URL fallbacks when Chrome won't open. No profile picker. */
+export function LoginPrompt(props: { accountId: string; title: string; body: string }) {
+  const { ctl } = useApp()
+  const renderer = useRenderer()
+  const [idx, setIdx] = useState(0)
+  const options = [
+    { label: "Open Chrome to sign in", hint: "own window for this account",
+      run: () => void ctl.login(props.accountId, { browser: "dedicated" }) },
+    { label: "Open muse.ai in default browser", hint: "if Chrome doesn't open",
+      run: () => void ctl.login(props.accountId, { browser: "default" }) },
+    { label: "Copy sign-in URL", hint: SIGN_IN_URL,
+      run: () => {
+        const ok = copyText(renderer, SIGN_IN_URL)
+        ctl.toast(ok ? `Copied ${SIGN_IN_URL} — paste it into any browser and sign in`
+                     : "This terminal can't set the clipboard", ok ? "success" : "error")
+        // Stay open: copying is a step toward signing in, not the end.
+      } },
+  ]
+  useListKeys(options.length, idx, setIdx, (i) => options[i]?.run())
+  return (
+    <Modal width={62} title={props.title} top={8}>
+      <box height={1} />
+      <text fg={theme.text} wrapMode="word">{props.body}</text>
+      <box height={1} />
+      {options.map((o, i) => {
+        const on = i === idx
+        return (
+          <box key={o.label} flexDirection="row" height={1}
+            backgroundColor={on ? theme.selection : undefined}
+            onMouseDown={() => { setIdx(i); o.run() }}>
+            <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
+            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">
+              {o.label}
+            </text>
+            <box flexGrow={1} />
+            <text fg={theme.textFaint} flexShrink={0}>{o.hint}</text>
+            <text>{" "}</text>
+          </box>
+        )
+      })}
+      <box flexDirection="row" gap={2} marginTop={1}>
+        <Kbd k="↑↓" label="Move" dim />
+        <Kbd k="↵" label="Choose" dim />
+        <Kbd k="esc" label="Cancel" dim />
       </box>
     </Modal>
   )

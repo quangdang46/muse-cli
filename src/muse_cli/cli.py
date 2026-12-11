@@ -21,7 +21,8 @@ import time
 import unicodedata
 import urllib.parse
 
-from . import __version__, accounts as account_store, browsers, usage as usage_store
+from . import (__version__, accounts as account_store, browsers,
+               build_stamp, usage as usage_store)
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
                       fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
@@ -445,6 +446,22 @@ def cmd_auth_export(args):
               "(waiting up to 10 minutes)...", file=sys.stderr, flush=True)
         try:
             jar, source = browsers.dedicated_login(profile_dir)
+        except browsers.BrowserCookieError as e:
+            print(f"cookie export failed: {e}", file=sys.stderr)
+            print(f"Left {cookies_file} unchanged.", file=sys.stderr)
+            sys.exit(1)
+    elif choice == "default":
+        # Fallback when the dedicated window will not open: sign in in
+        # the ordinary default browser; we poll for the login to appear
+        # or change, then the duplicate-VM check below still applies.
+        print(f"Opening {browsers.LOGIN_URL} in your default browser "
+              f"for account '{acct['id']}' ({acct['label']}): sign in "
+              "there (switch accounts first if another one is signed "
+              "in) and this connects itself. If no window appears, "
+              f"copy {browsers.LOGIN_URL} into your browser "
+              "(waiting up to 10 minutes)...", file=sys.stderr, flush=True)
+        try:
+            jar, source = browsers.default_browser_login()
         except browsers.BrowserCookieError as e:
             print(f"cookie export failed: {e}", file=sys.stderr)
             print(f"Left {cookies_file} unchanged.", file=sys.stderr)
@@ -2292,7 +2309,9 @@ def cmd_tui(args):
 
 def build_parser():
     ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
-    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    ap.add_argument("--version", action="version",
+                    version=f"%(prog)s {__version__}\n"
+                            f"{build_stamp()['package_path']}")
     ap.add_argument("--account", dest="muse_account", default=None, metavar="ID",
                     help="muse.ai account to use (see `accounts list`); "
                          "default: $MUSE_CLI_ACCOUNT or the active account. "
@@ -2340,11 +2359,13 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--browser", default="auto",
-                   choices=["auto", "dedicated", "firefox", *browsers.BROWSERS, "agent-browser"],
+                   choices=["auto", "dedicated", "default", "firefox", *browsers.BROWSERS,
+                            "agent-browser"],
                    help="where to read the login (default: auto = Chromium browsers "
                         "on macOS, then Firefox, then agent-browser; dedicated = open "
                         "a browser window on this account's own profile and wait "
-                        "for you to sign in there)")
+                        "for you to sign in there; default = open muse.ai in your "
+                        "default browser and wait for the login to appear/change)")
     p.add_argument("--profile", default=None,
                    help="browser profile folder to read (see `auth profiles`); "
                         "use this to export a second account")
@@ -2360,13 +2381,15 @@ def build_parser():
     p = a.add_parser("add", help="add an account and save its browser login")
     p.add_argument("label", help="name for the account, e.g. work")
     p.add_argument("--browser", default="auto",
-                   choices=["auto", "dedicated", "firefox", *browsers.BROWSERS, "agent-browser"])
+                   choices=["auto", "dedicated", "default", "firefox", *browsers.BROWSERS,
+                            "agent-browser"])
     p.add_argument("--profile", default=None, help="browser profile folder (see `auth profiles`)")
     p.add_argument("--no-login", action="store_true", help="only register the account")
     p.set_defaults(fn=cmd_accounts_add)
     p = a.add_parser("login", help="save a fresh browser login for an account")
     p.add_argument("id"); p.add_argument("--browser", default="auto",
-                   choices=["auto", "dedicated", "firefox", *browsers.BROWSERS, "agent-browser"])
+                   choices=["auto", "dedicated", "default", "firefox", *browsers.BROWSERS,
+                            "agent-browser"])
     p.add_argument("--profile", default=None, help="browser profile folder (see `auth profiles`)")
     p.set_defaults(fn=cmd_accounts_login)
     p = a.add_parser("check", help="probe sign-in status (all accounts, or one)")

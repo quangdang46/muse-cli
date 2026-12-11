@@ -192,6 +192,7 @@ muse-cli auth profiles                       # browser profiles holding a muse.a
 muse-cli accounts add work --browser dedicated  # opens a browser window on work's own profile; user signs in there (waits up to 10 min)
 muse-cli accounts add work --profile <p>     # or save that profile's login as account "work"
 muse-cli accounts login work --browser dedicated  # re-sign-in in the account's dedicated profile
+muse-cli accounts login work --browser default    # fallback: opens muse.ai in the default browser, waits for login to appear/change
 muse-cli accounts login work --profile <p>   # refresh one account's login from a profile
 muse-cli accounts check                      # probe every account (exit 1 if any is signed out; stderr warns on cookies expiring <7 days)
 muse-cli accounts refresh work               # re-read login from work's dedicated browser profile, no window opens
@@ -213,6 +214,11 @@ missing) with a profile kept at `accounts/<id>/browser-profile`, waits up
 to 10 minutes for the user to sign in at muse.ai in that window, then
 exports the cookies over the DevTools protocol. Prefer it when adding an
 account interactively; it cannot read another account's profile by mistake.
+If the dedicated window will not open, `--browser default` opens
+https://muse.ai/ in the user's default browser and polls for the login
+to appear or change (an unchanged other-account login is not exported;
+the duplicate-VM check still applies). `muse-cli --version` prints the
+install path too, to tell a checkout from a stale install.
 Health is persisted connector-style: an auth refusal (401/403) marks the
 account `signed_out`, a network/gateway failure marks it `unknown` (never a
 false sign-out), and `last_checked_at`/`cookie_expires_at` ride along in

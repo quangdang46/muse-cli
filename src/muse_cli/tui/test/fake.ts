@@ -88,7 +88,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   let failSend = opts.failFirstSend
   let recordingId: string | null = null
 
-  setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
+  setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true, bridge_path: "/fake/bridge.py" } }), 0)
 
   function handle(method: string, params: any): any {
     if (params?.account_id && byAccount[params.account_id]) {
@@ -103,6 +103,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           auth_error: "no cookies at ~/.config/muse-cli/cookies.txt" }
         return { account_id: acct, vm_id: `vm-${acct}`, chat: { session_id: active, title: "main chat" },
           identity: { name: acct === "work" ? "Work Muse" : "Test" },
+          version: "0.0.0-test", bridge_path: "/fake/bridge.py",
           accounts: accounts.map((a) => ({ ...a, active: a.id === acct })), active_account_id: acct }
       case "accounts":
         return { accounts, active_account_id: accountId }
@@ -314,7 +315,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       case "status":
         return { vm_id: "vm-test", sessions: data().sessions.length, unread: { total: 2 }, identity: {} }
       case "ping":
-        return { pong: true }
+        return { pong: true, version: "0.0.0-test", bridge_path: "/fake/bridge.py" }
       case "shutdown":
         return {}
     }

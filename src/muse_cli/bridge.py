@@ -15,7 +15,8 @@ import sys
 import threading
 import time
 
-from . import __version__, accounts as account_store, audio, browsers, cli, extras, media, usage as usage_store
+from . import (__version__, accounts as account_store, audio, browsers,
+               build_stamp, cli, extras, media, usage as usage_store)
 from .chat import QUIET, WAIT, is_not_found, load_state, save_state
 from .dictation import Dictation, DictationError, card_recorder
 from .gateway import AuthError, GatewayError, fetch_voyager_token, load_cookies
@@ -53,6 +54,16 @@ FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
 
 class BadRequest(Exception):
     pass
+
+
+def _stamped(result):
+    """Result plus the build stamp (version + install paths).
+
+    Between releases every install reports the same version, so the
+    paths are how the app footer tells a checkout from a stale install.
+    """
+    stamp = build_stamp()
+    return {**result, **stamp, "build": stamp}
 
 
 def _payload(ev):
@@ -902,7 +913,7 @@ class Backend:
         return self.tracker.session_id
 
     def m_ping(self, p):
-        return {"pong": True}
+        return _stamped({"pong": True})
 
     def m_shutdown(self, p):
         return {}
@@ -919,9 +930,12 @@ class Backend:
         name = ident.get("name") if isinstance(ident, dict) else None
         if name:
             self.note_health("signed_in", vm_id=gw.vm_id, identity_name=name)
-        return {"account_id": self.account_id, "account_label": self.account_label,
-                "vm_id": gw.vm_id, "chat": chat_of(st.get("session_id"), st.get("title")),
-                "identity": ident}
+        return _stamped(
+            {"account_id": self.account_id,
+             "account_label": self.account_label,
+             "vm_id": gw.vm_id,
+             "chat": chat_of(st.get("session_id"), st.get("title")),
+             "identity": ident})
 
     def m_accounts(self, p):
         return {"accounts": [self.account_row()], "active_account_id": self.account_id}
@@ -1553,7 +1567,7 @@ class Supervisor:
         if not isinstance(params, dict):
             raise BadRequest("params must be an object")
         if method == "ping":
-            return {"pong": True}, []
+            return _stamped({"pong": True}), []
         if method == "shutdown":
             return {}, []
         if method == "accounts":
@@ -1596,11 +1610,13 @@ class Supervisor:
                 raise
             # One account failing to sign in must not hide the others.
             st = runtime.backend.load_state()
-            result = {"account_id": account_id,
-                      "account_label": runtime.backend.account_label,
-                      "vm_id": None, "identity": None,
-                      "chat": chat_of(st.get("session_id"), st.get("title")),
-                      "auth_error" if isinstance(e, AuthError) else "connection_error": str(e)}
+            result = _stamped(
+                {"account_id": account_id,
+                 "account_label": runtime.backend.account_label,
+                 "vm_id": None, "identity": None,
+                 "chat": chat_of(st.get("session_id"), st.get("title")),
+                 "auth_error" if isinstance(e, AuthError)
+                 else "connection_error": str(e)})
         if method in ("dictation_stop", "voice_call_stop") and params.get("cancel"):
             with self._lock:
                 if self.audio_owner == account_id:
@@ -1857,7 +1873,8 @@ def main(argv=None):
     demo = args.demo or os.environ.get("MUSE_CLI_DEMO") == "1"
     writer = Writer(isolate_stdout())
     try:
-        writer.event("ready", {"version": __version__, "demo": demo})
+        writer.event("ready", {**build_stamp(), "build": build_stamp(),
+                               "demo": demo})
         serve(make_backend(demo, writer.event), sys.stdin.fileno(), writer)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
