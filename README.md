@@ -256,6 +256,7 @@ muse-cli --account work status                    # any command, on one account 
 muse-cli status --all                             # status of every account, in parallel
 muse-cli accounts check                           # probe every account's sign-in (warns when a login cookie expires within 7 days)
 muse-cli accounts refresh work                    # re-read work's login from its dedicated browser profile, no window
+muse-cli accounts auto-approve work safe          # opt-in: auto-approve read-only permission cards (off|safe|all; money/delete/send/destructive always ask)
 muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
 muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
 muse-cli accounts import --label work < cookies.json  # import one account's cookies JSON from stdin

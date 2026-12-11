@@ -96,6 +96,17 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
       run: () => ctl.promptRenameAccount(a.id),
     })
     cmds.push({
+      id: `auto-approve-${a.id}`, group: "Accounts", icon: "✓",
+      label: `Auto-approve: ${a.label} — ${a.auto_approve ?? "off"} (cycle off→safe→all)`,
+      hint: "money/delete/send always ask",
+      run: () => ctl.cycleAutoApprove(a.id),
+    })
+    if ((a.auto_approve ?? "off") !== "off") cmds.push({
+      id: `auto-approve-off-${a.id}`, group: "Accounts", icon: "✕",
+      label: `Turn auto-approve off: ${a.label}`,
+      run: () => void ctl.setAutoApprove(a.id, "off"),
+    })
+    cmds.push({
       id: `remove-account-${a.id}`, group: "Accounts", icon: "✕",
       label: `Remove account: ${a.label}`, hint: "x in /accounts",
       run: () => ctl.confirmRemoveAccount(a.id),
@@ -730,6 +741,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     { label: "Switch to this account", short: "Switch", hint: "s", run: (a) => { ctl.setOverlay(null); void ctl.switchAccount(a.id) } },
     { label: "Check now", short: "Check", hint: "c", run: (a) => { setActionsFor(null); void runCheck(a) } },
     { label: "Rescan Chrome profiles", short: "Rescan", hint: "l", run: () => { setActionsFor(null); void ctl.syncChromeAccounts() } },
+    { label: "Auto-approve: cycle off → safe → all", short: "Auto✓", hint: "t", run: (a) => { setActionsFor(null); ctl.cycleAutoApprove(a.id) } },
     { label: "Rename…", short: "Rename", hint: "r", run: (a) => ctl.promptRenameAccount(a.id) },
     { label: "Remove account…", short: "Remove", hint: "x", run: (a) => confirmRemove(a, false) },
     { label: "Remove + purge saved login…", short: "Purge", hint: "", run: (a) => confirmRemove(a, true) },
@@ -752,8 +764,9 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     else if (key.name === "s") actions[0]!.run(current)
     else if (key.name === "c") actions[1]!.run(current)
     else if (key.name === "l") actions[2]!.run(current)
-    else if (key.name === "r") actions[3]!.run(current)
-    else if (key.name === "x") actions[4]!.run(current)
+    else if (key.name === "t") actions[3]!.run(current)
+    else if (key.name === "r") actions[4]!.run(current)
+    else if (key.name === "x") actions[5]!.run(current)
     else if (key.name === "a") ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })
   })
 
@@ -781,6 +794,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
       a.approvals ? `${a.approvals} approval${a.approvals > 1 ? "s" : ""}` : "no approvals",
       `used ${whenAgo(a.last_used_at, now)}`,
       `checked ${whenAgo(a.last_checked_at, now)}`,
+      `auto-approve ${a.auto_approve ?? "off"}`,
     ].join(" · ")
     const title = `${a.label}${a.identity_name && a.identity_name !== a.label ? ` · ${a.identity_name}` : ""}${focused ? "  (current)" : ""}`
     return (
@@ -810,7 +824,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
             ? <text fg={theme.yellow} flexShrink={0}>checking…</text>
             : on ? (
               <box flexDirection="row" flexShrink={0}>
-                {actions.slice(0, 5).map((act) => (
+                {actions.slice(0, 6).map((act) => (
                   <box key={act.label} marginLeft={1} onMouseDown={() => act.run(a)}>
                     <text fg={theme.link}>{act.short}</text>
                   </box>
@@ -855,7 +869,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
       <box flexDirection="row" gap={1} marginTop={1} marginBottom={1}>
         <Kbd k="↑↓" label="Account" dim />
         <Kbd k="↵" label="Actions" dim />
-        <Kbd k="s c l r x" label="Quick actions" dim />
+        <Kbd k="s c l t r x" label="Quick actions" dim />
         <box flexGrow={1} />
         <box onMouseDown={() => void ctl.syncChromeAccounts()}>
           <text fg={theme.link}>⟳ Import</text>
@@ -913,6 +927,7 @@ export const HELP: [string, [string, string][]][] = [
       ["⟳ Import", "accounts auto-import from Chrome profiles signed in at muse.ai; rescan after signing in"],
       ["Ctrl+K", "palette also has Remove account / Rename account per account"],
       ["/remove-account", "remove an account (asks first); /rename-account renames"],
+      ["/auto-approve", "off|safe|all per account (t in /accounts); money, delete, send, credentials and destructive actions always ask"],
       ["right-click", "that menu belongs to your terminal, not muse-cli"],
       ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
       ["Tab", "switch between the chat list and the main pane"],

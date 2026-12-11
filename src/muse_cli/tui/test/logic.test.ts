@@ -143,7 +143,9 @@ describe("Controller", () => {
     expect(fake.sent.some((r: any) => r.method === "accounts_sync_chrome")).toBe(true)
     await until(() => store.get().toasts.some((t) => t.text.includes("Imported 1")))
     // accounts_updated from a background import refreshes + toasts once.
-    fake.emitEvent("accounts_updated", { summary: { imported: 0, updated: 2, skipped: 1 } })
+    fake.emitEvent("accounts_updated", { summary: { imported: [],
+      updated: [{ id: "personal", label: "Personal" }, { id: "work", label: "Work" }],
+      skipped: [{ browser: "chrome", profile: "Profile 9", reason: "expired" }] } })
     await until(() => store.get().toasts.some((t) => t.text.includes("updated 2")))
   })
 
@@ -324,6 +326,31 @@ describe("Controller", () => {
     expect(help).toContain("terminal")
   })
 
+  test("auto-approve is opt-in per account via slash and palette", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    expect(store.get().accounts[0]?.auto_approve ?? "off").toBe("off")
+
+    expect(ctl.runSlash("/auto-approve safe")).toBe(true)
+    await until(() => store.get().accounts.find((a) => a.id === "personal")?.auto_approve === "safe")
+    expect(store.get().accounts.find((a) => a.id === "personal")?.auto_approve).toBe("safe")
+    expect(store.get().accounts.find((a) => a.id === "work")?.auto_approve ?? "off").toBe("off")
+    expect(store.get().toasts.some((t) => t.text.includes("Auto-approve safe"))).toBe(true)
+
+    const cmds = paletteCommands(ctl, store.get())
+    expect(cmds.map((c) => c.label)).toContain("Auto-approve: Personal — safe (cycle off→safe→all)")
+    expect(cmds.map((c) => c.label)).toContain("Turn auto-approve off: Personal")
+    cmds.find((c) => c.id === "auto-approve-off-personal")!.run()
+    await until(() => store.get().accounts.find((a) => a.id === "personal")?.auto_approve === "off")
+    expect(store.get().accounts.find((a) => a.id === "personal")?.auto_approve).toBe("off")
+
+    const help = HELP.flatMap(([, rows]) => rows.map(([k, d]) => `${k} ${d}`)).join("\n")
+    expect(help).toContain("/auto-approve")
+    expect(help).toContain("always ask")
+  })
+
   test("accounts overview: check, rename, sign-in again, remove with notices", async () => {
     const fake = createFakeTransport()
     const store = new Store()
@@ -471,6 +498,26 @@ describe("Controller", () => {
     expect(expired.title).toBe("Work: muse.ai login expired")
   })
 
+  test("importing a new account hints at removing the connect placeholder", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
+    await ctl.addAccount("ACC 3")
+    await until(() => store.get().overlay?.kind === "connect")
+    // Background import creates a different account; ACC 3 stays cookieless.
+    fake.emitEvent("accounts_updated", {
+      accounts: store.get().accounts,
+      summary: { imported: [{ id: "acc-9", label: "ACC 9" }], updated: [], skipped: [] },
+    })
+    await until(() => store.get().toasts.some((t) =>
+      t.text.includes("Imported 1 (ACC 9)") || t.text.includes("placeholder")))
+    expect(store.get().toasts.some((t) =>
+      t.text.includes('"ACC 3" still has no login') && t.text.includes("✕"))).toBe(true)
+    expect(store.get().overlay?.kind).toBe("connect")
+  })
+
   test("fresh account auth noise does not toast over the connect prompt", async () => {
     const fake = createFakeTransport()
     const store = new Store()
@@ -482,7 +529,11 @@ describe("Controller", () => {
     const toastsBefore = store.get().toasts.length
     fake.emitEvent("connection", { account_id: "trading", state: "auth_needed" })
     fake.emitEvent("log", { account_id: "trading", level: "error",
-      text: "no cookies at ~/.config/muse-cli/accounts/trading/cookies.txt" })
+      text: "no cookies at /Users/x/.config/muse-cli/accounts/trading/cookies.txt. " +
+        "Run `muse-cli accounts login trading` after logging in at https://muse.ai/" })
+    // Every toast path is suppressed centrally, not just the log handler.
+    ctl.toast("Trading: no cookies at ~/.config/muse-cli/accounts/trading/cookies.txt", "error")
+    ctl.toast("Run `muse-cli accounts login trading`", "error")
     await Bun.sleep(30)
     expect(store.get().toasts.length).toBe(toastsBefore)
     // But a background account that had cookies expiring still toasts.
@@ -552,6 +603,13 @@ describe("Controller", () => {
     expect(chromeSyncText({ imported: 2, updated: 1, skipped: 0 })).toBe("Imported 2, updated 1 accounts from Chrome")
     expect(chromeSyncText({ imported: 1, updated: 0, skipped: 2 })).toBe("Imported 1 account from Chrome")
     expect(chromeSyncText({ imported: 0, updated: 0, skipped: 3 })).toContain("No new")
+    // Real bridge shape: arrays of entry objects, labels listed.
+    expect(chromeSyncText({ imported: [{ id: "acc-2", label: "ACC 2" }],
+      updated: [{ id: "www", label: "www" }, { id: "default", label: "default" },
+        { id: "acc-3", label: "ACC 3" }], skipped: [] }))
+      .toBe("Imported 1 (ACC 2), updated 3 (www, default, ACC 3) accounts from Chrome")
+    expect(chromeSyncText({ imported: [], updated: [], skipped: [{ reason: "expired" }] }))
+      .toContain("No new")
     const fake = createFakeTransport()
     const store = new Store()
     const ctl = new Controller(new Bridge(fake), store)

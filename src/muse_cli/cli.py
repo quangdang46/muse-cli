@@ -80,7 +80,8 @@ def load_config(account=None):
             json.dump(cfg, fh, indent=2)
     cfg.update(paths)
     cfg.update({"account_id": acct["id"], "account_label": acct["label"],
-                "config_dir": CONFIG_DIR})
+                "config_dir": CONFIG_DIR,
+                "auto_approve": acct.get("auto_approve") or "off"})
     return cfg
 
 def connect(cfg):
@@ -745,6 +746,11 @@ def cmd_accounts_use(args):
 
 def cmd_accounts_rename(args):
     acct = account_store.rename_account(CONFIG_DIR, args.id, args.label)
+    out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
+
+
+def cmd_accounts_auto_approve(args):
+    acct = account_store.set_auto_approve(CONFIG_DIR, args.id, args.policy)
     out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
 
 
@@ -2548,6 +2554,13 @@ def build_parser():
     p.add_argument("id"); p.set_defaults(fn=cmd_accounts_use)
     p = a.add_parser("rename", help="rename an account")
     p.add_argument("id"); p.add_argument("label"); p.set_defaults(fn=cmd_accounts_rename)
+    p = a.add_parser("auto-approve",
+                     help="opt-in approval automation for an account: off "
+                          "(default), safe (read-only cards), all (everything "
+                          "except money/delete/send/credentials/destructive)")
+    p.add_argument("id")
+    p.add_argument("policy", choices=list(account_store.AUTO_APPROVE_POLICIES))
+    p.set_defaults(fn=cmd_accounts_auto_approve)
     p = a.add_parser("remove", help="remove an account from the registry")
     p.add_argument("id")
     p.add_argument("--purge", action="store_true", help="also delete its saved login files")

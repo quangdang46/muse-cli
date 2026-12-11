@@ -735,6 +735,41 @@ class HealthAndOverviewTest(unittest.TestCase):
                 finally:
                     sup.close()
 
+    def test_auto_approve_policy_per_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            rows, _ = accounts.list_accounts(tmp)
+            self.assertEqual([r["auto_approve"] for r in rows], ["off", "off"])
+            accounts.set_auto_approve(tmp, "work", "safe")
+            rows, _ = accounts.list_accounts(tmp)
+            by_id = {r["id"]: r["auto_approve"] for r in rows}
+            self.assertEqual(by_id, {"default": "off", "work": "safe"})
+            with self.assertRaises(accounts.AccountError):
+                accounts.set_auto_approve(tmp, "work", "everything")
+            with self.assertRaises(accounts.AccountError):
+                accounts.set_auto_approve(tmp, "nope", "all")
+            # Supervisor applies it live to that account's backend only.
+            backends = []
+            for aid in ("default", "work"):
+                b = make_backend(aid, FakeGW(f"vm-{aid}"))
+                b.cfg["config_dir"] = tmp
+                backends.append(b)
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(lambda n, d: None, backends=backends,
+                                        active_id="default")
+                try:
+                    res = sup.dispatch("account_auto_approve",
+                                       {"account_id": "work", "policy": "all"})
+                    rows = {r["id"]: r["auto_approve"] for r in res["accounts"]}
+                    self.assertEqual(rows, {"default": "off", "work": "all"})
+                    self.assertEqual(backends[1].auto_approve, "all")
+                    self.assertEqual(backends[0].auto_approve, "off")
+                    with self.assertRaises(bridge.BadRequest):
+                        sup.dispatch("account_auto_approve",
+                                     {"account_id": "work", "policy": "yes"})
+                finally:
+                    sup.close()
+
     def test_demo_remove_and_rename_in_memory(self):
         with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "20"}):
             sup = bridge.make_backend(True, lambda n, d: None)

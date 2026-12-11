@@ -4,10 +4,53 @@ import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../contex
 import { bytes, clock, dayLabel, fileName, host, quotePreview, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
 import type { Pending } from "../store"
+import { IMAGE_PREVIEW_CELLS, base64ToBytes, detectImageProtocol, isImageFile } from "../terminal-image"
 import { gradientAt, gradientWave, theme } from "../theme"
 import { GradientText, spinner } from "./common"
 
 const FILE_BADGE: Record<string, string> = { image: "IMG", video: "VID", audio: "AUD", document: "DOC", link: "URL" }
+
+// Inline image previews via OpenTUI's <image>: kitty graphics on
+// WezTerm/kitty/Ghostty, unicode blocks inside herdr/tmux/iTerm2 (see
+// terminal-image.ts). Bytes come from the bridge (sandbox files are not
+// reachable from the TUI) and are cached per path for the session.
+const imageBytesCache = new Map<string, Promise<Uint8Array>>()
+const imageProtocol = detectImageProtocol()
+
+function ImagePreview(props: { file: FileRef }) {
+  const { ctl } = useApp()
+  const [bytes, setBytes] = useState<Uint8Array | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let live = true
+    let pending = imageBytesCache.get(props.file.path)
+    if (!pending) {
+      pending = ctl.request("image_preview", { path: props.file.path }, 120_000)
+        .then((res) => base64ToBytes(res.data))
+      imageBytesCache.set(props.file.path, pending)
+      pending.catch(() => imageBytesCache.delete(props.file.path))
+    }
+    pending.then(
+      (b) => { if (live) setBytes(b) },
+      () => { if (live) setFailed(true) },
+    )
+    return () => { live = false }
+  }, [props.file.path])
+  if (failed) return null // the file chip below stays as the fallback
+  if (!bytes) {
+    return <text fg={theme.textFaint} selectable={false}>▣ loading image…</text>
+  }
+  return (
+    <image
+      source={bytes}
+      protocol={imageProtocol.protocol === "off" ? "blocks" : imageProtocol.protocol}
+      fit="fit"
+      width={IMAGE_PREVIEW_CELLS.width}
+      height={IMAGE_PREVIEW_CELLS.height}
+      onError={() => setFailed(true)}
+    />
+  )
+}
 
 function FileChips(props: { files: FileRef[]; hasText: boolean }) {
   const { ctl } = useApp()
@@ -20,8 +63,9 @@ function FileChips(props: { files: FileRef[]; hasText: boolean }) {
         const badge = ` ${FILE_BADGE[kind] ?? "FILE"} `
         const size = f.byte_len ? `${bytes(f.byte_len)}  ·  ` : ""
         return (
+          <box key={f.path} flexDirection="column" gap={0}>
+          {isImageFile(f) && imageProtocol.protocol !== "off" ? <ImagePreview file={f} /> : null}
           <box
-            key={f.path}
             flexDirection="row"
             gap={1}
             onMouseDown={() => ctl.download(f.path)}
@@ -35,6 +79,7 @@ function FileChips(props: { files: FileRef[]; hasText: boolean }) {
                 {size}<span fg={theme.link}>↓ Download</span>
               </text>
             </box>
+          </box>
           </box>
         )
       })}
