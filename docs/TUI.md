@@ -62,14 +62,21 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   as an `installing` dictation event meanwhile. macOS needs microphone access
   for the terminal; without it the card records zeros, which the bridge
   reports as a microphone error.
-- Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
-  With nothing selected, the shortcut opens a picker. You can also open it
-  via `Ctrl+K` → **Copy a message…** on keyboards without Insert. Press
-  `Enter` or click a message to copy its text, including the Markdown source.
-  OSC 52 clipboard writes must be supported and enabled in the outer terminal,
-  including over SSH. With tmux, add `set -g allow-passthrough on` to
-  `~/.tmux.conf` and reload it. The terminal does not acknowledge OSC 52
-  writes, so the app cannot tell whether the clipboard was actually updated.
+- Drag over text to select it; releasing the mouse copies it and toasts
+  `Copied N chars` (`MUSE_CLI_COPY_ON_SELECT=0` turns auto-copy off).
+  `Ctrl+Shift+C` (or `Cmd+C` where the terminal reports it) copies the
+  selection again, and `Ctrl+Shift+Insert` copies it or, with nothing
+  selected, opens a message picker (also `Ctrl+K` → **Copy a message…**);
+  `Enter` or a click copies a whole message, Markdown source included.
+  The app captures the mouse, so the outer terminal's own selection never
+  sees a plain drag: hold `Shift` while dragging to select with the
+  terminal instead (WezTerm's default mouse-reporting bypass). Copying
+  writes every clipboard that can take it — the host clipboard on a local
+  session (plus `pbcopy` on macOS) and OSC 52 to the terminal — so it
+  still lands when a multiplexer such as herdr or tmux drops OSC 52
+  (tmux: `set -g allow-passthrough on`). Over SSH only OSC 52 is used,
+  since the host clipboard would be the remote machine's. OSC 52 is never
+  acknowledged, so that path alone cannot confirm the clipboard changed.
 - `Ctrl+T`, or a click on **Call Muse** in the status bar, calls Muse over
   ICE-TCP. Press it again (or click **Hang up**) to cancel or hang up, even with
   an overlay open. Starting needs the chat view open with no overlay. The status bar shows
@@ -356,3 +363,10 @@ Override with `MUSE_CLI_IMAGE_PROTOCOL=auto|kitty|sixel|blocks|off`;
 `off` restores chip-only transcripts. OpenTUI's own
 `OPENTUI_IMAGE_PROTOCOL` / `OPENTUI_GRAPHICS=false` also apply under
 `auto`.
+
+The preview box follows the image's real aspect ratio (read from the
+bytes) and fills the chat column up to 96×30 cells on a card background.
+Blocks are only 2×2 subpixels per cell with no dither/background options
+in OpenTUI, so a small box made detailed or dark images look sparse;
+in herdr the app toasts the kitty_graphics hint once when an image
+renders as blocks.

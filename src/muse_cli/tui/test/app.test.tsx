@@ -652,10 +652,41 @@ describe("App", () => {
     await s.renderOnce()
     expect(s.renderer.getSelection()?.getSelectedText()).toContain("sourdough")
     s.mockInput.pressKey("\u001B[2~", { ctrl: true, shift: true })
-    await frame((x) => x.includes("Copied selection"))
+    await frame((x) => /Copied \d+ chars/.test(x))
     expect(copied).toContain("sourdough")
     expect(store.get().overlay).toBeNull()
     expect(s.renderer.getSelection()).toBeNull()
+  })
+
+  test("releasing a drag copies the selection without a keypress", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => /Copied \d+ chars/.test(x))
+    expect(copied).toContain("sourdough")
+  })
+
+  test("Ctrl+Shift+C copies the selection instead of quitting", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    let copied = ""
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied = text
+      return true
+    }
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await s.renderOnce()
+    copied = ""
+    // Kitty keyboard CSI-u for Ctrl+Shift+C, as WezTerm sends it; plain
+    // Ctrl+C is indistinguishable from it without the protocol.
+    s.renderer.stdin.emit("data", Buffer.from("\u001B[99;6u"))
+    await frame((x) => /Copied \d+ chars/.test(x))
+    expect(copied).toContain("sourdough")
   })
 
   test("the copy picker follows the newest message when history loads late", async () => {

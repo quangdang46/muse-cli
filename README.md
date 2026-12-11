@@ -363,11 +363,13 @@ dependencies, which takes a few seconds once per release.
   palette. If you selected text within one message, `Ctrl+R` quotes that message
   directly. A preview sits above the message box (`Esc` cancels), and the sent
   reply shows the quoted message above its bubble.
-- Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
-  With nothing selected, the shortcut opens a message picker. On Mac keyboards
-  without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
-  requires OSC 52 clipboard-write support in your outer terminal, including
-  over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
+- Drag over text to select and copy it (`MUSE_CLI_COPY_ON_SELECT=0` disables
+  auto-copy); `Ctrl+Shift+C`/`Cmd+C` copies the selection again, and
+  `Ctrl+Shift+Insert` or `Ctrl+K` → **Copy a message…** copies a whole
+  message. Hold `Shift` while dragging to select with your terminal instead.
+  Copying uses the host clipboard locally (plus `pbcopy` on macOS) and
+  OSC 52, so it works through multiplexers such as herdr and tmux
+  (`set -g allow-passthrough on`) and over SSH.
 - `Ctrl+T` (or clicking **Call Muse** in the status bar) starts and hangs up a
   voice call to Muse over ICE-TCP. Starting needs the chat view open with no
   overlay; hanging up works anywhere. The command palette has both too. Run
