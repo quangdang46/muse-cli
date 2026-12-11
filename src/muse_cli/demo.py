@@ -782,8 +782,18 @@ class DemoBackend(Backend):
                 "usage": {**usage, "checked_at": checked}, "error": None}
 
     def account_row(self):
+        from datetime import datetime, timedelta, timezone
         row = super().account_row()
         row["usage_percent"] = self.m_account_usage({})["usage"]["percent_used"]
+        now = datetime.now(timezone.utc)
+        row.update({
+            "identity_name": self.world.profile["name"],
+            "has_cookies": True,
+            "cookie_expires_at": int((now + timedelta(days=30)).timestamp()),
+            "last_used_at": now.isoformat().replace("+00:00", "Z"),
+            "last_checked_at": now.isoformat().replace("+00:00", "Z"),
+            "vm_id": self.world.profile["vm_id"],
+        })
         return row
 
     def run_login(self, browser=None, profile=None):

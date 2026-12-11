@@ -252,7 +252,9 @@ muse-cli accounts add work --browser dedicated    # opens a browser window on wo
 muse-cli accounts add work --profile <profile>    # or add from an existing browser profile (`auth profiles` lists them)
 muse-cli --account work status                    # any command, on one account (or MUSE_CLI_ACCOUNT=work)
 muse-cli status --all                             # status of every account, in parallel
-muse-cli accounts check                           # probe every account's sign-in
+muse-cli accounts check                           # probe every account's sign-in (warns when a login cookie expires within 7 days)
+muse-cli accounts refresh work                    # re-read work's login from its dedicated browser profile, no window
+muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
 muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
 muse-cli threads                                  # main chat + side chats

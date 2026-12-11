@@ -193,7 +193,9 @@ muse-cli accounts add work --browser dedicated  # opens a browser window on work
 muse-cli accounts add work --profile <p>     # or save that profile's login as account "work"
 muse-cli accounts login work --browser dedicated  # re-sign-in in the account's dedicated profile
 muse-cli accounts login work --profile <p>   # refresh one account's login from a profile
-muse-cli accounts check                      # probe every account (exit 1 if any is signed out)
+muse-cli accounts check                      # probe every account (exit 1 if any is signed out; stderr warns on cookies expiring <7 days)
+muse-cli accounts refresh work               # re-read login from work's dedicated browser profile, no window opens
+muse-cli doctor [--account work] [--no-probe] # JSON diagnosis + problems[] (exit 1 on missing cookies/signed_out)
 muse-cli accounts usage                      # plan usage/quota per account (exit 1 if any row errors)
 muse-cli accounts use work                   # make it the default account
 muse-cli --account work status               # any command on one account
@@ -209,6 +211,10 @@ Chrome/Brave/Edge/Chromium on macOS (Firefox elsewhere) with a profile kept
 at `accounts/<id>/browser-profile`, waits up to 10 minutes for the user to
 sign in at muse.ai in that window, then exports. Prefer it when adding an
 account interactively; it cannot read another account's profile by mistake.
+Health is persisted connector-style: an auth refusal (401/403) marks the
+account `signed_out`, a network/gateway failure marks it `unknown` (never a
+false sign-out), and `last_checked_at`/`cookie_expires_at` ride along in
+account rows. `doctor` is the first stop when an account misbehaves.
 Adding an account verifies the exported login's VM against the accounts
 already registered: exporting the same muse.ai account twice is refused and
 the target account's old login is restored. Each account is a distinct

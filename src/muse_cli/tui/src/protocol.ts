@@ -26,6 +26,13 @@ export type Account = {
   vm_id?: string | null
   identity_name?: string | null
   has_cookies?: boolean
+  /** ISO string or epoch (s or ms), depending on the bridge build. */
+  last_used_at?: string | number | null
+  last_checked_at?: string | number | null
+  /** Epoch seconds when the saved login cookie expires; null = session/unknown. */
+  cookie_expires_at?: number | null
+  /** Flat quota percent when the bridge sends it outside `usage`. */
+  usage_percent?: number | null
   unread?: number
   approvals?: number
   thinking?: boolean
@@ -199,6 +206,8 @@ export type Methods = {
   accounts: [{}, { accounts: Account[]; active_account_id: string }]
   account_check: [A, { id: string; label: string; status: string; vm_id?: string | null; identity?: any; error?: string | null; accounts?: Account[]; active_account_id?: string }]
   account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
+  account_rename: [{ account_id: string; label: string }, { accounts: Account[]; active_account_id: string }]
+  account_remove: [{ account_id: string; purge?: boolean }, { accounts: Account[]; active_account_id: string }]
   account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
   login: [A & { browser?: string; profile?: string }, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
   login_profiles: [A, { profiles: LoginProfile[] }]

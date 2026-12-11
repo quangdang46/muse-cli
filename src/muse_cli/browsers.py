@@ -365,8 +365,7 @@ def _firefox_exe():
     return None
 
 
-def _dedicated_browser():
-    """(kind, name, executable): Chromium on macOS, Firefox elsewhere."""
+def _find_dedicated_browser():
     if supported():
         for name, exe in CHROMIUM_APPS.items():
             if os.path.isfile(exe):
@@ -374,6 +373,27 @@ def _dedicated_browser():
     exe = _firefox_exe()
     if exe:
         return "firefox", "firefox", exe
+    return None
+
+
+def dedicated_browser_info():
+    """Which browser a dedicated sign-in would open, for `doctor`."""
+    found = _find_dedicated_browser()
+    if found:
+        kind, name, _exe = found
+        return {"available": True, "browser": name, "kind": kind, "error": None}
+    return {"available": False, "browser": None, "kind": None,
+            "error": "no Chrome, Brave, Edge, Chromium or Firefox found"
+                     if supported() else
+                     "no Firefox found (Chromium cookies cannot be read "
+                     "back off macOS)"}
+
+
+def _dedicated_browser():
+    """(kind, name, executable): Chromium on macOS, Firefox elsewhere."""
+    found = _find_dedicated_browser()
+    if found:
+        return found
     if supported():
         raise BrowserCookieError(
             "no Chrome, Brave, Edge, Chromium or Firefox found to open a "
@@ -438,6 +458,50 @@ def _dedicated_jar(kind, name, profile_dir, key_for, decrypt, key_cache):
             "value": _decrypt(blob, key, host, decrypt) if blob else value}
            for host, cname, cpath, secure, expires, value, blob in rows]
     return jar if _valid_sess(jar) else None
+
+
+def read_dedicated_profile(profile_dir, key_for=_safe_storage_key,
+                           decrypt=_aes_cbc_decrypt):
+    """Re-read the login from an account's dedicated profile, no window.
+
+    The connector's session keeper re-exports from the per-account profile;
+    this is the same move for a login that was refreshed in that profile
+    since the last export. Raises BrowserCookieError with the remedy when
+    the profile has no usable sign-in yet.
+    """
+    if os.path.isfile(os.path.join(profile_dir, "cookies.sqlite")):
+        jar = _dedicated_jar("firefox", "firefox", profile_dir,
+                             key_for, decrypt, {})
+        if jar:
+            return jar, "dedicated firefox profile"
+        raise BrowserCookieError(
+            "the dedicated browser profile has no muse.ai sign-in yet; "
+            "run `muse-cli accounts login <id> --browser dedicated` and "
+            "sign in there first")
+    if _chromium_store(profile_dir):
+        # The profile does not record which Chromium made it; the installed
+        # ones go first, a wrong Safe Storage key just fails to decrypt.
+        names = [n for n, exe in CHROMIUM_APPS.items() if os.path.isfile(exe)]
+        names += [n for n in BROWSERS if n not in names]
+        errors = []
+        for name in names:
+            try:
+                jar = _dedicated_jar("chromium", name, profile_dir,
+                                     key_for, decrypt, {})
+            except BrowserCookieError as e:
+                errors.append(str(e))
+                continue
+            if jar:
+                return jar, f"dedicated {name} profile"
+        raise BrowserCookieError(
+            "the dedicated browser profile has no muse.ai sign-in yet; "
+            "run `muse-cli accounts login <id> --browser dedicated` and "
+            "sign in there first"
+            + (f" ({'; '.join(errors)})" if errors else ""))
+    raise BrowserCookieError(
+        f"no dedicated browser profile at {profile_dir} yet; run "
+        "`muse-cli accounts login <id> --browser dedicated` to create one "
+        "and sign in there")
 
 
 def _close_browser(proc):

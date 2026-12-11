@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import io
 import json
 import os
 import stat
@@ -9,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from muse_cli import accounts, bridge, browsers, cli
-from muse_cli.gateway import AuthError
+from muse_cli.gateway import AuthError, GatewayError
 
 
 class RegistryTest(unittest.TestCase):
@@ -419,6 +421,245 @@ class SupervisorTest(unittest.TestCase):
             self.assertIn("baseline", res)
         finally:
             sup.close()
+
+
+class HealthAndOverviewTest(unittest.TestCase):
+    def test_cookie_expiry_reads_only_the_expiry_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "work")
+            cookies = accounts.account_paths(tmp, work)["cookies_file"]
+            self.assertIsNone(accounts.cookie_expires_at(cookies))
+            accounts.write_cookie_jar(cookies, [
+                {"name": "hatch_sess", "value": "secret", "domain": ".muse.ai",
+                 "expires": 4102444800}])
+            self.assertEqual(accounts.cookie_expires_at(cookies), 4102444800)
+            row = accounts.public_account(tmp, work, "work")
+            self.assertTrue(row["has_cookies"])
+            self.assertEqual(row["cookie_expires_at"], 4102444800)
+            self.assertNotIn("secret", json.dumps(row))
+            accounts.write_cookie_jar(cookies, [
+                {"name": "hatch_sess", "value": "secret", "domain": ".muse.ai",
+                 "expires": 0}])
+            self.assertIsNone(accounts.cookie_expires_at(cookies))
+
+    def test_mark_checked_persists_health_without_churning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            row = accounts.mark_checked(tmp, "work", status="signed_out")
+            self.assertEqual(row["status"], "signed_out")
+            self.assertIsNotNone(row["last_checked_at"])
+            stamp = os.stat(os.path.join(tmp, "accounts.json")).st_mtime_ns
+            accounts.mark_checked(tmp, "work", status="signed_out")
+            self.assertEqual(
+                os.stat(os.path.join(tmp, "accounts.json")).st_mtime_ns, stamp)
+            row = accounts.mark_checked(tmp, "work", status="unknown")
+            self.assertEqual(row["status"], "unknown")
+
+    def _backend(self, tmp, fail=None):
+        def connect(cfg):
+            if fail:
+                raise fail
+            return FakeGW("vm-work")
+        return bridge.Backend(
+            lambda n, d: None, connect=connect,
+            cfg={"node_id": "n", "cookies_file": "x", "config_dir": tmp,
+                 "account_id": "work", "account_label": "Work"},
+            account_id="work", account_label="Work")
+
+    def test_bridge_health_auth_refused_vs_transient(self):
+        cases = [(AuthError("expired"), "signed_out"),
+                 (GatewayError(403, {}), "signed_out"),
+                 (GatewayError(502, {}), "unknown"),
+                 (RuntimeError("network down"), "unknown")]
+        for fail, status in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                accounts.add_account(tmp, "work")
+                accounts.mark_checked(tmp, "work", status="signed_in")
+                backend = self._backend(tmp, fail=fail)
+                with self.assertRaises(type(fail)):
+                    backend.gw()
+                row, _ = accounts.get_account(tmp, "work")
+                self.assertEqual(row["status"], status, fail)
+                self.assertIsNotNone(row["last_checked_at"])
+
+    def test_supervisor_remove_and_rename_real_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "work")
+            accounts.add_account(tmp, "research")
+            backends = []
+            for aid in ("default", "work", "research"):
+                b = make_backend(aid, FakeGW(f"vm-{aid}"))
+                b.cfg["config_dir"] = tmp
+                backends.append(b)
+            with patch.object(cli, "CONFIG_DIR", tmp):
+                sup = bridge.Supervisor(lambda n, d: None, backends=backends,
+                                        active_id="work")
+                try:
+                    res = sup.dispatch("account_rename",
+                                       {"account_id": "work", "label": "Work Muse"})
+                    labels = {r["id"]: r["label"] for r in res["accounts"]}
+                    self.assertEqual(labels["work"], "Work Muse")
+                    with self.assertRaisesRegex(bridge.BadRequest, "default"):
+                        sup.dispatch("account_remove", {"account_id": "default"})
+                    work_dir = os.path.join(tmp, "accounts", "work")
+                    res = sup.dispatch("account_remove",
+                                       {"account_id": "work", "purge": True})
+                    self.assertEqual(res["active_account_id"], "default")
+                    self.assertEqual([r["id"] for r in res["accounts"]],
+                                     ["default", "research"])
+                    self.assertFalse(os.path.exists(work_dir))
+                    rows, active = accounts.list_accounts(tmp)
+                    self.assertEqual([r["id"] for r in rows],
+                                     ["default", "research"])
+                    self.assertEqual(active, "default")
+                    row = res["accounts"][0]
+                    for key in ("identity_name", "last_used_at",
+                                "last_checked_at", "has_cookies",
+                                "cookie_expires_at", "usage_percent"):
+                        self.assertIn(key, row)
+                finally:
+                    sup.close()
+
+    def test_demo_remove_and_rename_in_memory(self):
+        with patch.dict(os.environ, {"MUSE_CLI_DEMO_SPEED": "20"}):
+            sup = bridge.make_backend(True, lambda n, d: None)
+        try:
+            res = sup.dispatch("account_rename",
+                               {"account_id": "work", "label": "Trading"})
+            row = next(r for r in res["accounts"] if r["id"] == "work")
+            self.assertEqual(row["label"], "Trading")
+            self.assertTrue(row["has_cookies"])
+            self.assertIsNotNone(row["cookie_expires_at"])
+            self.assertEqual(row["identity_name"], "Muse Work")
+            sup.dispatch("connect", {"account_id": "work"})
+            res = sup.dispatch("account_remove", {"account_id": "work"})
+            self.assertEqual(res["active_account_id"], "personal")
+            sup.dispatch("account_remove", {"account_id": "research"})
+            with self.assertRaisesRegex(bridge.BadRequest, "last account"):
+                sup.dispatch("account_remove", {"account_id": "personal"})
+        finally:
+            sup.close()
+
+    def test_accounts_refresh_reads_dedicated_profile(self):
+        jar = [{"name": "hatch_sess", "value": "fresh", "domain": ".muse.ai",
+                "expires": 4102444800}]
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "trading")
+            out = io.StringIO()
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli.browsers, "read_dedicated_profile",
+                                 return_value=(jar, "dedicated chrome profile")) as read, \
+                    patch.object(cli, "fetch_session_info",
+                                 return_value={"vm_id": "vm-trading"}), \
+                    contextlib.redirect_stdout(out):
+                cli.cmd_accounts_refresh(argparse.Namespace(id="trading"))
+            read.assert_called_once_with(
+                os.path.join(tmp, "accounts", "trading", "browser-profile"))
+            row = json.loads(out.getvalue())
+            self.assertEqual(row["cookie_expires_at"], 4102444800)
+            self.assertEqual(row["status"], "signed_in")
+
+    def test_accounts_refresh_without_profile_login_keeps_cookies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.add_account(tmp, "trading")
+            cookies = os.path.join(tmp, "accounts", "trading", "cookies.txt")
+            with open(cookies, "w") as fh:
+                fh.write("hatch_sess=old")
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli.browsers, "read_dedicated_profile",
+                                 side_effect=cli.browsers.BrowserCookieError(
+                                     "no muse.ai sign-in yet")):
+                with self.assertRaises(SystemExit):
+                    cli.cmd_accounts_refresh(argparse.Namespace(id="trading"))
+            with open(cookies) as fh:
+                self.assertEqual(fh.read(), "hatch_sess=old")
+
+    def test_check_warns_about_expiring_cookie(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "work")
+            cookies = accounts.account_paths(tmp, work)["cookies_file"]
+            accounts.write_cookie_jar(cookies, [
+                {"name": "hatch_sess", "value": "x", "domain": ".muse.ai",
+                 "expires": int(time.time()) + 3 * 86400}])
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli, "connect",
+                                 return_value=FakeGW("vm-work")), \
+                    contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                cli.cmd_accounts_check(argparse.Namespace(id="work"))
+            rows = json.loads(out.getvalue())
+            self.assertEqual(rows[0]["status"], "signed_in")
+            self.assertIsNotNone(rows[0]["cookie_expires_at"])
+            self.assertIn("expires in about 3 day", err.getvalue())
+
+    def test_doctor_reports_problems_and_exit_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "work")
+            cookies = accounts.account_paths(tmp, work)["cookies_file"]
+            accounts.write_cookie_jar(cookies, [
+                {"name": "hatch_sess", "value": "x", "domain": ".muse.ai",
+                 "expires": int(time.time()) + 2 * 86400}])
+            out = io.StringIO()
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli.browsers, "dedicated_browser_info",
+                                 return_value={"available": True,
+                                               "browser": "chrome",
+                                               "kind": "chromium",
+                                               "error": None}), \
+                    patch("muse_cli.tui.find_bun", return_value="/bin/bun"), \
+                    patch("muse_cli.tui.bun_version", return_value=(1, 3, 14)), \
+                    contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.cmd_doctor(argparse.Namespace(
+                        doctor_account=None, no_probe=True))
+            self.assertEqual(ctx.exception.code, 1)   # default has no cookies
+            report = json.loads(out.getvalue())
+            self.assertFalse(report["ok"])
+            codes = {p["code"] for p in report["problems"]}
+            self.assertIn("missing_cookies", codes)
+            self.assertIn("cookie_expiring", codes)
+            self.assertTrue(report["bun"]["usable"])
+            self.assertEqual(report["dedicated_browser"]["browser"], "chrome")
+            # One healthy account, no probe: ok, expiry warning does not fail.
+            out = io.StringIO()
+            with patch.object(cli, "CONFIG_DIR", tmp), \
+                    patch.object(cli.browsers, "dedicated_browser_info",
+                                 return_value={"available": True,
+                                               "browser": "chrome",
+                                               "kind": "chromium",
+                                               "error": None}), \
+                    patch("muse_cli.tui.find_bun", return_value="/bin/bun"), \
+                    patch("muse_cli.tui.bun_version", return_value=(1, 3, 14)), \
+                    contextlib.redirect_stdout(out):
+                cli.cmd_doctor(argparse.Namespace(
+                    doctor_account="work", no_probe=True))
+            self.assertTrue(json.loads(out.getvalue())["ok"])
+
+    def test_doctor_probe_signed_out_is_serious_transient_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = accounts.add_account(tmp, "work")
+            cookies = accounts.account_paths(tmp, work)["cookies_file"]
+            accounts.write_cookie_jar(cookies, [
+                {"name": "hatch_sess", "value": "x", "domain": ".muse.ai",
+                 "expires": 4102444800}])
+            for fail, code in ((AuthError("expired"), 1),
+                               (RuntimeError("network down"), None)):
+                out = io.StringIO()
+                with patch.object(cli, "CONFIG_DIR", tmp), \
+                        patch.object(cli, "connect", side_effect=fail), \
+                        contextlib.redirect_stdout(out):
+                    if code:
+                        with self.assertRaises(SystemExit) as ctx:
+                            cli.cmd_doctor(argparse.Namespace(
+                                doctor_account="work", no_probe=False))
+                        self.assertEqual(ctx.exception.code, code)
+                    else:
+                        cli.cmd_doctor(argparse.Namespace(
+                            doctor_account="work", no_probe=False))
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["accounts"][0]["status"],
+                                 "signed_out" if code else "unknown")
 
 
 if __name__ == "__main__":

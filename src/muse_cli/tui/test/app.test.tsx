@@ -78,6 +78,41 @@ describe("App", () => {
     expect(f).toContain("Plus")
   })
 
+  test("accounts overview shows cards with meter, expiry warning and actions", async () => {
+    const { setup: s, frame, store, ctl, fake } = await mount(144, 44)
+    await frame((x) => x.includes("Accounts") && x.includes("28%"))
+    ctl.openAccountsOverview()
+    const f = await frame((x) => x.includes("Accounts overview") && x.includes("login expires in"))
+    // Card per account: identity, pill, quota meter + plan, activity, expiry.
+    expect(f).toContain("Personal")
+    expect(f).toContain("Test Muse")
+    expect(f).toContain("online")
+    expect(f).toContain("████")
+    expect(f).toContain("28% used")
+    expect(f).toContain("Plus")
+    expect(f).toContain("Work")
+    expect(f).toContain("unlimited")
+    expect(f).toContain("thinking")
+    expect(f).toContain("checked")
+    expect(store.get().overlay?.kind).toBe("accounts")
+
+    // Keyboard: down to Work, Enter opens its action list, c checks it.
+    s.mockInput.pressArrow("down")
+    await Bun.sleep(60)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Actions for Work") && x.includes("Remove + purge"))
+    s.mockInput.pressArrow("down")
+    await Bun.sleep(60)
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("✓ Work: signed in"))
+    expect(fake.sent.some((r: any) => r.method === "account_check" && r.params.account_id === "work")).toBe(true)
+
+    // Sign in again (l) opens the dedicated-browser picker for the selected card.
+    s.mockInput.pressKey("l")
+    await frame((x) => x.includes("Open browser to sign in"))
+    expect(store.get().overlay?.kind).toBe("login_profiles")
+  })
+
   test("typing and Enter sends, and the reply renders", async () => {
     const { setup: s, frame, fake } = await mount()
     await frame((x) => x.includes("Message your Muse"))

@@ -35,13 +35,17 @@ export type Loadable<T> = { status: "idle" | "loading" | "ready" | "error"; data
 export type Toast = { id: number; text: string; level: "info" | "success" | "error"; at: number }
 export type DetailBody = string | { task: Task; runs: TaskRun[] }
 
+/** Structured outcome of an account action, shown inside the overview. */
+export type AccountNotice = { level: "ok" | "error"; text: string }
+
 export type Overlay =
   | null
   | { kind: "palette"; query: string }
   | { kind: "help" }
   | { kind: "copy" }
-  | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account"; target?: string }
+  | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
+  | { kind: "accounts"; index?: number; notice?: AccountNotice | null }
   | { kind: "login_profiles"; title: string; body: string; accountId: string; profiles: LoginProfile[]; pick: (choice: { browser: string; profile?: string } | null) => void }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }

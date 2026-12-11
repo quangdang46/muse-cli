@@ -57,7 +57,9 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
       {accounts.length > 1 || !picker ? (
         <box flexDirection="column" flexShrink={0} paddingBottom={1} border={["bottom"]} borderColor={theme.divider}>
           <box flexDirection="row" paddingLeft={titleInset} paddingRight={1} paddingTop={1} height={2}>
-            <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>Accounts</text>
+            <box onMouseDown={() => ctl.openAccountsOverview()}>
+              <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>Accounts ›</text>
+            </box>
             <box flexGrow={1} />
             <box onMouseDown={() => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })}>
               <text fg={theme.link} selectable={false}>+ Add</text>

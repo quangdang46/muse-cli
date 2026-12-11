@@ -18,7 +18,7 @@ export const SLASH = [
   { cmd: "/files", args: "", desc: "Files in this chat" },
   { cmd: "/history", args: "", desc: "Load older messages" },
   { cmd: "/account", args: "[name|number]", desc: "Switch account" },
-  { cmd: "/accounts", args: "", desc: "Show all accounts" },
+  { cmd: "/accounts", args: "", desc: "Accounts overview" },
   { cmd: "/login", args: "", desc: "Sign in again from your browser" },
   { cmd: "/help", args: "", desc: "Keys and commands" },
   { cmd: "/quit", args: "", desc: "Leave muse-cli" },
