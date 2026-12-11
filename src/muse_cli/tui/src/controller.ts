@@ -128,6 +128,12 @@ export class Controller {
       b.on("message", (d) => {
         if (!this.isFocused(d.account_id)) {
           const row = this.s.accounts.find((a) => a.id === d.account_id)
+          // Prefetch into the snapshot so switching to this account
+          // renders the reply immediately instead of refetching history.
+          this.patchSnapshot(d.account_id!, d.session_id, (snap) => ({
+            messages: mergeMessages(snap.messages ?? [], [d.message]),
+            draft: null, thinkingSince: null, awaiting: false,
+          }))
           if (d.message.role === "assistant" && d.message.final && !d.message.widget) {
             this.patchAccount(d.account_id!, { unread: (row?.unread ?? 0) + 1, thinking: false })
             this.toast(`${this.accountLabel(d.account_id)} replied`, "success")
@@ -140,6 +146,9 @@ export class Controller {
       b.on("draft", (d) => {
         if (!this.isFocused(d.account_id)) {
           this.patchAccount(d.account_id!, { thinking: true })
+          this.patchSnapshot(d.account_id!, d.session_id, () => ({
+            draft: d.message, thinkingSince: null, awaiting: true,
+          }))
           return
         }
         if (!this.isActive(d.session_id)) return
@@ -491,6 +500,16 @@ export class Controller {
     return notice
   }
 
+  /** Merge a background account event into its saved snapshot, when the
+   *  event belongs to the chat that snapshot shows. */
+  private patchSnapshot(accountId: string, sessionId: string | null | undefined,
+                        patch: (snap: Partial<State>) => Partial<State>) {
+    const snap = this.snapshots.get(accountId)
+    if (!snap) return
+    if ((snap.chat?.session_id ?? null) !== (sessionId ?? null)) return
+    this.snapshots.set(accountId, { ...snap, ...patch(snap) })
+  }
+
   private snapshot(): Partial<State> {
     const s = this.s
     return {
@@ -527,6 +546,11 @@ export class Controller {
       }),
       accounts: this.s.accounts.map((a) => ({ ...a, active: a.id === accountId })),
       activeAccountId: accountId, overlay: null, sidebarPeek: false,
+      // Snapshot renders instantly; first visit shows the skeleton
+      // instead of a blank transcript while history loads. Either way
+      // the sidebar/composer stay interactive (phase stays ready).
+      historyLoading: !(saved?.messages?.length),
+      ...(this.s.phase === "ready" ? { phase: "ready" as const } : {}),
       focus: (saved?.view ?? "chat") === "chat" ? "composer" : "list",
       ...(opts.skipConnect ? { phase: "ready" as const, connection: "auth_needed" as const } : {}),
     })
@@ -546,8 +570,16 @@ export class Controller {
         phase: "ready",
       })
       const chat = saved?.chat ?? res.chat
-      await this.openChat(chat, { quiet: true, keepView: true })
-      if (gen !== this.generation) return
+      if (saved?.messages?.length && !opts.force) {
+        // Transcript already on screen from the snapshot (kept current
+        // by background events); refresh history behind it without
+        // blanking or blocking the switch.
+        void this.openChat(chat, { quiet: true, keepView: true, cached: true })
+          .catch((e) => { if (gen === this.generation) this.toast(errText(e), "error") })
+      } else {
+        await this.openChat(chat, { quiet: true, keepView: true, refresh: opts.force })
+        if (gen !== this.generation) return
+      }
       this.patchAccount(accountId, { unread: this.s.unread })
       this.refreshSessions()
       void this.refreshAccounts()
@@ -697,7 +729,7 @@ export class Controller {
     }
   }
 
-  async openChat(chat: Chat, opts: { quiet?: boolean; keepView?: boolean } = {}) {
+  async openChat(chat: Chat, opts: { quiet?: boolean; keepView?: boolean; refresh?: boolean; cached?: boolean } = {}) {
     if (!chat.session_id) chat = { session_id: null, title: "main chat" }
     const accountId = this.s.activeAccountId
     const same = (chat.session_id ?? null) === (this.s.chat.session_id ?? null) && this.s.messages.length > 0
@@ -712,7 +744,11 @@ export class Controller {
       focus: view === "chat" ? "composer" : "list",
     })
     try {
-      const res = await this.request("open", { session_id: chat.session_id, title: chat.title, limit: HISTORY })
+      const res = await this.request("open", {
+        session_id: chat.session_id, title: chat.title, limit: HISTORY,
+        ...(opts.refresh ? { refresh: true } : {}),
+        ...(opts.cached ? { cached: true } : {}),
+      })
       if (accountId !== this.s.activeAccountId) return
       if ((this.s.chat.session_id ?? null) !== (res.chat.session_id ?? null)) return
       this.store.set((s) => ({ chat: res.chat, messages: mergeMessages(s.messages, res.messages), historyLoading: false }))

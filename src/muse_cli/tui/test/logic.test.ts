@@ -177,6 +177,48 @@ describe("Controller", () => {
     await until(() => store.get().messages.some((m) => m.seq === 13))
   })
 
+  test("switching back renders the snapshot instantly, background reply included", async () => {
+    const fake = createFakeTransport({ methodDelayMs: { connect: 250, open: 250 } })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await ctl.switchAccount("work")
+    expect(store.get().messages.map((m) => m.seq)).toEqual([210, 211])
+
+    fake.emitEvent("message", { account_id: "personal", session_id: null, message: {
+      seq: 999, id: "assistant-999", role: "assistant", text: "background reply",
+      at_ms: Date.now(), final: true, push: false, files: [] } })
+    await Bun.sleep(10)
+
+    const switching = ctl.switchAccount("personal")
+    await Bun.sleep(20)  // connect/open still in flight (250 ms each)
+    expect(store.get().activeAccountId).toBe("personal")
+    expect(store.get().historyLoading).toBe(false)
+    expect(store.get().messages.map((m) => m.seq)).toContain(13)
+    expect(store.get().messages.map((m) => m.seq)).toContain(999)
+    await switching
+    // Background refresh merged without blanking the transcript.
+    await until(() => store.get().messages.some((m) => m.seq === 999))
+    expect(store.get().messages.length).toBeGreaterThan(0)
+  })
+
+  test("first switch to an account shows loading, UI stays interactive", async () => {
+    const fake = createFakeTransport({ methodDelayMs: { connect: 200, open: 200 } })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    const switching = ctl.switchAccount("work")
+    await Bun.sleep(20)
+    expect(store.get().activeAccountId).toBe("work")
+    expect(store.get().phase).toBe("ready")
+    expect(store.get().historyLoading).toBe(true)
+    expect(store.get().messages).toEqual([])
+    expect(store.get().focus).toBe("composer")
+    await switching
+    expect(store.get().historyLoading).toBe(false)
+    expect(store.get().messages.map((m) => m.seq)).toEqual([210, 211])
+  })
+
   test("usage loads per account, refreshes on switch, errors stay quiet", async () => {
     const fake = createFakeTransport()
     const store = new Store()
