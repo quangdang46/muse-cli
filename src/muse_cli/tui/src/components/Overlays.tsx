@@ -1,9 +1,9 @@
 import { TextAttributes, type BoxRenderable, type InputRenderable, type ScrollBoxRenderable } from "@opentui/core"
-import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
+import { useKeyboard, useRenderer } from "@opentui/react"
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { copyText } from "../clipboard"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
-import { useApp, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
+import { useApp, useDims, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Account, Approval, ApprovalOption } from "../protocol"
 import { accountPill, accountUsagePercent, clock, cookieExpiry, fuzzyScore, meterBar, plural, quotePreview, truncate, usageBadge, usageLevel, whenAgo, width, windowOf } from "../format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type AccountNotice, type DetailBody, type State } from "../store"
@@ -157,7 +157,7 @@ function useListKeys(length: number, sel: number, move: (i: number) => void, pic
 }
 
 function Modal(props: { width: number; title?: string; children: ReactNode; borderColor?: string; top?: number }) {
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const w = modalWidth(props.width, dims)
   return (
     <box position="absolute" left={0} top={0} width="100%" height="100%" alignItems="center" zIndex={50}>
@@ -193,7 +193,7 @@ export function Palette(props: { query: string }) {
   const space = useS((x) => x.view)
   const [q, setQ] = useState(props.query)
   const [idx, setIdx] = useState(0)
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const all = useMemo(() => paletteCommands(ctl, ctl.store.get(), dims.width), [ctl, sessions, accounts, chat, sidebarOpen, space, dims.width])
   const list = useMemo(() => {
     if (!q.trim()) return all
@@ -284,7 +284,7 @@ export function CopyMode() {
   const items = useMemo(() => messages.filter((m) => m.text.trim()), [messages])
   // Follow the newest message until the user moves the picker.
   const [pickedSeq, setPickedSeq] = useState<number | null>(null)
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const max = Math.max(1, Math.min(12, dims.height - Math.floor(dims.height * 0.12) - 12))
   const last = Math.max(0, items.length - 1)
   const sel = pickedSeq === null ? last : items.findIndex((m) => m.seq === pickedSeq)
@@ -364,7 +364,7 @@ export function QuoteMode() {
   )
   // Follow the newest message until the user moves the picker.
   const [picked, setPicked] = useState<number | null>(null)
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const { sel, start, view } = listWindow(items, picked ?? items.length - 1, dims)
 
   const quote = (m: (typeof items)[number]) => {
@@ -447,7 +447,7 @@ export function Approvals() {
   const { ctl } = useApp()
   const approvals = useS((s) => s.approvals)
   const renderer = useRenderer()
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const now = useNow(1000)
   const scroll = useRef<ScrollBoxRenderable>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -721,7 +721,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
   const { ctl } = useApp()
   const accounts = useS((s) => s.accounts)
   const activeAccountId = useS((s) => s.activeAccountId)
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const [idx, setIdx] = useState(props.index ?? 0)
   const [actionsFor, setActionsFor] = useState<string | null>(null)
   const [actionIdx, setActionIdx] = useState(0)
@@ -886,7 +886,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
 export function Detail(props: { title: string; subtitle?: string; body: DetailBody; loading?: boolean }) {
   const style = useSyntaxStyle()
   const renderBlock = useRenderBlock()
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const tick = useTick(80, !!props.loading)
   const content = useRef<BoxRenderable>(null)
   const [rows, setRows] = useState(0)
@@ -978,7 +978,7 @@ export const HELP: [string, [string, string][]][] = [
 
 export function Help() {
   const version = useS((s) => s.version)
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const compact = dims.width < 58
   return (
     <Modal width={74} title="Keyboard shortcuts" top={2}>

@@ -69,6 +69,26 @@ describe("App", () => {
     expect(f).toContain("online")
   })
 
+  test("many image previews share one resize listener", async () => {
+    const { setup: s, frame, store } = await mount(144, 44)
+    await frame((x) => x.includes("Message your Muse"))
+    const before = s.renderer.listenerCount("resize")
+    // Each ImagePreview used to call useTerminalDimensions(), adding a
+    // renderer resize listener per image until Bun's MaxListeners warning
+    // painted over the UI. Dims now come from one App-level subscription.
+    store.set({
+      messages: Array.from({ length: 15 }, (_, i) => ({
+        seq: 1000 + i, id: `img-${i}`, role: "assistant" as const, text: `photo ${i}`,
+        at_ms: Date.now(), final: true, push: false,
+        files: [{ path: `sandbox://workspace/photo-${i}.png`, kind: "image", mime: "image/png", byte_len: 1234 }],
+      })),
+    })
+    await frame((x) => x.includes("photo 14"))
+    await Bun.sleep(100)
+    expect(s.renderer.listenerCount("resize")).toBe(before)
+    expect(before).toBeLessThanOrEqual(3)
+  })
+
   test("account usage badges show percent and unlimited", async () => {
     const { frame } = await mount(144)
     const f = await frame((x) => x.includes("Accounts") && x.includes("28%") && x.includes("∞"))

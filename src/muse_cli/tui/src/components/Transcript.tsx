@@ -1,7 +1,6 @@
 import { TextAttributes, imageInfo, type ScrollBoxRenderable } from "@opentui/core"
-import { useTerminalDimensions } from "@opentui/react"
 import { forwardRef, memo, useEffect, useMemo, useRef, useState } from "react"
-import { useApp, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
+import { useApp, useDims, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import { bytes, clock, dayLabel, fileName, host, quotePreview, truncate } from "../format"
 import type { Card, Choice, FileRef, Message } from "../protocol"
 import type { Pending } from "../store"
@@ -21,7 +20,7 @@ let herdrBlocksHintShown = false
 
 function ImagePreview(props: { file: FileRef }) {
   const { ctl } = useApp()
-  const dims = useTerminalDimensions()
+  const dims = useDims()
   const [bytes, setBytes] = useState<Uint8Array | null>(null)
   const [failed, setFailed] = useState(false)
   useEffect(() => {

@@ -13,6 +13,16 @@ export function useApp() {
   return v
 }
 
+// Terminal size, subscribed once in App and shared through context.
+// useTerminalDimensions() adds a renderer "resize" listener per caller, so
+// a transcript full of image previews (one call each) tripped the
+// MaxListeners warning, which Bun printed over the UI.
+export const DimsContext = createContext<{ width: number; height: number }>({ width: 80, height: 24 })
+
+export function useDims() {
+  return useContext(DimsContext)
+}
+
 export function useS<T>(select: (s: State) => T): T {
   const { store } = useApp()
   return useStore(store, select)

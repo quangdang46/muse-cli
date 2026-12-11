@@ -2,7 +2,7 @@ import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selecti
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
 import { copyOnSelectEnabled, copyText, isCopyKey } from "./clipboard"
-import { useApp, useS } from "./context"
+import { DimsContext, useApp, useS } from "./context"
 import { plural, truncate } from "./format"
 import { SIDEBAR_MIN, VIEWS, sidebarVisible, type View } from "./store"
 import { theme } from "./theme"
@@ -450,9 +450,12 @@ export function App() {
     }
   })
 
-  if (phase !== "ready") return <Splash />
+  if (phase !== "ready") return (
+    <DimsContext.Provider value={dims}><Splash /></DimsContext.Provider>
+  )
 
   return (
+    <DimsContext.Provider value={dims}>
     <box width="100%" height="100%" flexDirection="column" backgroundColor={theme.bg}>
       <box flexDirection="column" flexGrow={1} minHeight={0}>
         <box opacity={overlay ? 0.44 : 1} flexShrink={0}><Header width={dims.width} divider={!compact || view !== "chat"} /></box>
@@ -485,5 +488,6 @@ export function App() {
       <Toasts />
       <Overlay />
     </box>
+    </DimsContext.Provider>
   )
 }

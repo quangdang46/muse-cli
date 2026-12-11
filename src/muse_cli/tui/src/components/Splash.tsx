@@ -1,6 +1,6 @@
 import { TextAttributes } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/react"
-import { useApp, useS, useTick } from "../context"
+import { useKeyboard } from "@opentui/react"
+import { useApp, useDims, useS, useTick } from "../context"
 import { gradient, gradientWave, theme } from "../theme"
 import { Kbd, spinner } from "./common"
 
@@ -11,7 +11,7 @@ export function Splash() {
   const busy = useS((s) => s.syncBusy)
   const version = useS((s) => s.version)
   const demo = useS((s) => s.demo)
-  const { width, height } = useTerminalDimensions()
+  const { width, height } = useDims()
   const tick = useTick(70)
   const t = tick / 40
 
