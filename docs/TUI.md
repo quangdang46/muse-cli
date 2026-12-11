@@ -18,8 +18,17 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
 ```
 
 - The TypeScript app owns the terminal. It never talks to muse.ai itself.
-- The bridge is the only process with a `Gateway`. One worker thread makes
-  every gateway call, so the WebSocket has exactly one consumer. Dictation
+- The bridge is the only process with a `Gateway`. It runs one account
+  runtime per registered muse.ai account (`accounts.py` registry), each on
+  its own worker thread, so every account's WebSocket has exactly one
+  consumer while accounts connect, poll and send in parallel. A supervisor
+  routes each request by its `account_id` param (absent = the focused
+  account) and tags every event with `account_id`. Background accounts poll
+  unread/approvals/idle history at a slower cadence; sends always poll fast.
+  One account signing out or going offline never blocks the others.
+  Dictation and voice calls are global singletons (one microphone): starting
+  one while another account owns audio is a `bad_request`, and stop routes
+  to the owning account. Dictation
   starts the recorder on its worker and buffers audio while fetching a token
   and handshaking with Voyager. The bridge can stop and reap the recorder
   while that worker is waiting on the network.
@@ -246,19 +255,24 @@ once and Deny.
 microphone and Voyager failures). Events can arrive before the start reply.
 The app matches them by `recording_id` and ignores events after cancellation.
 
-The bridge tracks one active chat (`open`). It polls that chat's history:
-every 1 s from `send` until `idle`, otherwise every 8 s, and emits
-`message` for every final message newer than the last one it reported.
-That covers proactive pushes too. A poll failure never kills the loop; three
-failures in a row emit `connection` `offline` and the bridge reconnects with
-backoff.
+Each account runtime tracks one active chat (`open` for that account). It
+polls that chat's history: every 1 s from `send` until `idle`, otherwise
+every 8 s (16 s in the background), and emits `message` for every final
+message newer than the last one it reported. That covers proactive pushes
+too. A poll failure never kills the loop; three failures in a row emit
+`connection` `offline` and the bridge reconnects with backoff. Every event
+carries `account_id`; chat identity is the pair (`account_id`, `session_id`)
+because every account's main chat is `session_id: null`.
 
 ### Methods
 
 | method | params | result |
 | ------ | ------ | ------ |
-| `connect` | `{}` | `{"vm_id", "chat": Chat, "identity"}`; uses `chat.json` for the last chat |
-| `login` | `{}` | `{"ok": bool, "log": str}`; runs `auth export` with its output captured, reconnects on success |
+| `connect` | `{"account_id"?}` | `{"account_id", "vm_id", "chat": Chat, "identity", "accounts": [Account], "active_account_id"}`; focuses that account, uses its `chat.json` for the last chat. A sign-in failure returns `auth_error` (or `connection_error`) with the account list instead of an error, so other accounts stay usable |
+| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, unread, approvals, thinking |
+| `account_check` | `{"account_id"?}` | sign-in probe for one account |
+| `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
+| `login` | `{"account_id"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success |
 | `sessions` | `{"archived": false}` | `{"sessions": [Session]}`; main chat first, then pinned, then by `updated_at_ms` desc. `archived: true` also lists archived chats |
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message]}`; sets the active chat and saves `chat.json`. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
@@ -288,6 +302,11 @@ backoff.
 | `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
 | `ping` | `{}` | `{"pong": true}` |
-| `shutdown` | `{}` | `{}`, then the bridge closes the gateway and exits 0 |
+| `shutdown` | `{}` | `{}`, then the bridge closes every gateway and exits 0 |
+
+Every other method accepts `account_id` in params and acts on that account
+(default: the focused one). `approval_decide` must carry the approval's
+account; the app aggregates pending approvals across accounts, each labelled
+with its account.
 
 The bridge also exits when its stdin closes.

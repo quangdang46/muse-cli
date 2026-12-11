@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
-import type { Approval, ApprovalOption, Chat, Events, Message, Task, TaskRun } from "./protocol"
+import type { Account, Approval, ApprovalOption, Chat, Events, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -28,7 +28,41 @@ export class Controller {
   private recordingId: string | null = null
   private dictationTimer?: ReturnType<typeof setTimeout>
   private voiceAttempt: string | null = null
+  /** Per-account UI state, swapped in/out on switch; backends stay live. */
+  private snapshots = new Map<string, Partial<State>>()
+  private generation = 0
   onQuit: () => void = () => {}
+
+  /** Every request is scoped to the focused account unless told otherwise. */
+  request<M extends keyof Methods>(method: M, params?: Methods[M][0], timeoutMs?: number): Promise<Methods[M][1]> {
+    const scoped = { ...(this.s.activeAccountId ? { account_id: this.s.activeAccountId } : {}), ...(params as object ?? {}) }
+    return this.bridge.request(method, scoped as Methods[M][0], timeoutMs)
+  }
+
+  accountLabel(id?: string | null): string {
+    return this.s.accounts.find((a) => a.id === id)?.label ?? id ?? "account"
+  }
+
+  private isFocused(accountId?: string | null): boolean {
+    return !accountId || accountId === this.s.activeAccountId
+  }
+
+  private patchAccount(id: string, patch: Partial<Account>) {
+    this.store.set((s) => ({
+      accounts: s.accounts.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+    }))
+  }
+
+  private setAccounts(accounts: Account[] | undefined, activeId?: string) {
+    if (!accounts?.length) return
+    this.store.set((s) => ({
+      accounts: accounts.map((a) => {
+        const old = s.accounts.find((x) => x.id === a.id)
+        return { ...old, ...a, active: a.id === (activeId ?? s.activeAccountId) }
+      }),
+      ...(activeId ? { activeAccountId: activeId } : {}),
+    }))
+  }
 
   constructor(
     public bridge: Bridge,
@@ -46,6 +80,21 @@ export class Controller {
     this.unsubs.push(
       b.on("ready", (d) => this.store.set({ version: d.version, demo: d.demo })),
       b.on("connection", (d) => {
+        if (d.account_id) {
+          this.patchAccount(d.account_id, {
+            connection: d.state, connection_detail: d.detail ?? null,
+            // Only online/auth_needed say anything about sign-in; spreading
+            // `status: undefined` for connecting/offline would erase it.
+            ...(d.state === "online" ? { status: "signed_in" as const }
+              : d.state === "auth_needed" ? { status: "signed_out" as const } : {}),
+          })
+        }
+        if (!this.isFocused(d.account_id)) {
+          if (this.s.phase === "ready" && d.state === "auth_needed") {
+            this.toast(`${this.accountLabel(d.account_id)}: sign-in expired`, "error")
+          }
+          return
+        }
         const was = this.s.connection
         this.store.set({ connection: d.state, connectionDetail: d.detail ?? "" })
         if (this.s.phase !== "ready") return
@@ -54,18 +103,38 @@ export class Controller {
         if (d.state === "auth_needed") this.askLogin()
       }),
       b.on("message", (d) => {
+        if (!this.isFocused(d.account_id)) {
+          const row = this.s.accounts.find((a) => a.id === d.account_id)
+          if (d.message.role === "assistant" && d.message.final && !d.message.widget) {
+            this.patchAccount(d.account_id!, { unread: (row?.unread ?? 0) + 1, thinking: false })
+            this.toast(`${this.accountLabel(d.account_id)} replied`, "success")
+          }
+          return
+        }
         if (!this.isActive(d.session_id)) return
         this.receive(d.message)
       }),
       b.on("draft", (d) => {
+        if (!this.isFocused(d.account_id)) {
+          this.patchAccount(d.account_id!, { thinking: true })
+          return
+        }
         if (!this.isActive(d.session_id)) return
         this.store.set({ draft: d.message, thinkingSince: null })
       }),
       b.on("thinking", (d) => {
+        if (!this.isFocused(d.account_id)) {
+          this.patchAccount(d.account_id!, { thinking: true })
+          return
+        }
         if (!this.isActive(d.session_id)) return
         this.store.set({ thinkingSince: d.since_ms || Date.now(), awaiting: true })
       }),
       b.on("idle", (d) => {
+        if (!this.isFocused(d.account_id)) {
+          this.patchAccount(d.account_id!, { thinking: false })
+          return
+        }
         if (!this.isActive(d.session_id)) return
         const hadDraft = this.s.draft
         this.store.set({ awaiting: false, thinkingSince: null, draft: null })
@@ -102,6 +171,8 @@ export class Controller {
       b.on("unread", (d: any) => {
         const n = countUnread(d)
         if (n === null) return
+        if (d.account_id) this.patchAccount(d.account_id, { unread: n })
+        if (!this.isFocused(d.account_id)) return
         const changed = n !== this.s.unread
         this.store.set({ unread: n })
         // A reply in a side chat you aren't viewing only shows up as this count; refresh the list's badges.
@@ -109,11 +180,20 @@ export class Controller {
       }),
       b.on("approvals", (d) => {
         const pending = Array.isArray(d.pending) ? d.pending : []
-        // Pop the picker for a new request, but don't fight someone who closed it.
-        this.applyApprovals(pending, true)
+        const accountId = d.account_id ?? this.s.activeAccountId
+        const before = this.s.approvals.filter((a) => (a.account_id ?? this.s.activeAccountId) === accountId).length
+        this.patchAccount(accountId, { approvals: pending.length })
+        // Approvals aggregate across accounts; only the focused account
+        // pops the picker, background ones badge + toast.
+        this.applyApprovals(pending, accountId, this.isFocused(accountId))
+        if (!this.isFocused(accountId) && pending.length > before) {
+          this.toast(`${this.accountLabel(accountId)} needs approval`, "info")
+        }
       }),
       b.on("voice_call", (d) => this.onVoiceCall(d)),
-      b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
+      b.on("log", (d) => this.toast(
+        this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
+        d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
         this.resetDictation()
         this.store.set({ phase: "fatal", phaseDetail: "The muse-cli bridge stopped. See ~/.config/muse-cli/tui.log." })
@@ -152,14 +232,29 @@ export class Controller {
     setTimeout(() => this.store.set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), level === "error" ? 6000 : 3500)
   }
 
-  async boot() {
+  async boot(accountId?: string) {
     this.store.set({ phase: "connecting", phaseDetail: "Signing in to muse.ai" })
     try {
-      const res = await this.bridge.request("connect", {}, 90_000)
-      this.store.set({ vmId: res.vm_id ?? "", identity: res.identity ?? null, phaseDetail: "Opening your chat" })
+      const res = await this.bridge.request("connect",
+        { account_id: accountId ?? (this.s.activeAccountId || undefined) }, 90_000)
+      const active = res.active_account_id ?? res.account_id ?? accountId ?? this.s.activeAccountId
+      this.setAccounts(res.accounts, active)
+      this.store.set({
+        activeAccountId: active, vmId: res.vm_id ?? "", identity: res.identity ?? null,
+        phaseDetail: "Opening your chat",
+        connection: res.auth_error ? "auth_needed" : res.connection_error ? "offline" : "online",
+        connectionDetail: res.auth_error ?? res.connection_error ?? "",
+      })
+      if (res.auth_error && (res.accounts?.length ?? 1) <= 1) {
+        this.store.set({ phase: "auth", phaseDetail: res.auth_error })
+        return
+      }
       await this.openChat(res.chat, { quiet: true })
-      this.store.set({ phase: "ready", connection: "online" })
+      this.store.set({ phase: "ready" })
       this.refreshSessions()
+      void this.refreshAccounts()
+      if (res.auth_error) this.askLogin(active)
+      else if (res.connection_error) this.toast(res.connection_error, "error")
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "auth") {
         this.store.set({ phase: "auth", phaseDetail: e.message })
@@ -169,15 +264,100 @@ export class Controller {
     }
   }
 
-  async login() {
+  async refreshAccounts() {
+    try {
+      const res = await this.bridge.request("accounts", {})
+      this.setAccounts(res.accounts)
+    } catch {
+      // Badges are best-effort; events keep them current.
+    }
+  }
+
+  private snapshot(): Partial<State> {
+    const s = this.s
+    return {
+      connection: s.connection, connectionDetail: s.connectionDetail, vmId: s.vmId,
+      identity: s.identity, chat: s.chat, sessions: s.sessions, messages: s.messages,
+      draft: s.draft, thinkingSince: s.thinkingSince, awaiting: s.awaiting,
+      pending: s.pending, quote: s.quote, unread: s.unread, view: s.view,
+      sidebarIndex: s.sidebarIndex, feed: s.feed, goals: s.goals, ideas: s.ideas,
+      tasks: s.tasks, mail: s.mail, mailThread: s.mailThread, files: s.files,
+      selected: s.selected,
+    }
+  }
+
+  /** Focus another account. Every account stays connected in the background.
+   *  `force` re-runs connect + reopen + refresh for the already-focused
+   *  account (after a fresh login its transcript/state may be stale). */
+  async switchAccount(accountId: string, opts: { force?: boolean } = {}) {
+    if (accountId === this.s.activeAccountId && this.s.phase === "ready" && !opts.force) return
+    const gen = ++this.generation
+    this.snapshots.set(this.s.activeAccountId, this.snapshot())
+    const saved = this.snapshots.get(accountId)
+    const row = this.s.accounts.find((a) => a.id === accountId)
+    this.store.set({
+      ...(saved ?? {
+        connection: row?.connection ?? "connecting", connectionDetail: "",
+        vmId: row?.vm_id ?? "", identity: null,
+        chat: { session_id: null, title: "main chat" }, sessions: { status: "idle" },
+        messages: [], draft: null, thinkingSince: null, awaiting: false,
+        pending: [], quote: null, unread: row?.unread ?? 0, view: "chat" as View,
+        sidebarIndex: 0, feed: { status: "idle" }, goals: { status: "idle" },
+        ideas: { status: "idle" }, tasks: { status: "idle" }, mail: { status: "idle" },
+        mailThread: { status: "idle" }, files: { status: "idle" },
+        selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0 },
+      }),
+      accounts: this.s.accounts.map((a) => ({ ...a, active: a.id === accountId })),
+      activeAccountId: accountId, overlay: null, sidebarPeek: false,
+      focus: (saved?.view ?? "chat") === "chat" ? "composer" : "list",
+    })
+    try {
+      const res = await this.bridge.request("connect", { account_id: accountId }, 90_000)
+      if (gen !== this.generation) return
+      this.setAccounts(res.accounts, accountId)
+      this.store.set({
+        vmId: res.vm_id ?? this.s.vmId, identity: res.identity ?? this.s.identity,
+        connection: res.auth_error ? "auth_needed" : res.connection_error ? "offline" : "online",
+        connectionDetail: res.auth_error ?? res.connection_error ?? "",
+        phase: "ready",
+      })
+      const chat = saved?.chat ?? res.chat
+      await this.openChat(chat, { quiet: true, keepView: true })
+      if (gen !== this.generation) return
+      this.patchAccount(accountId, { unread: this.s.unread })
+      this.refreshSessions()
+      void this.refreshAccounts()
+      if (res.auth_error) this.askLogin(accountId)
+    } catch (e) {
+      if (gen !== this.generation) return
+      this.toast(`${this.accountLabel(accountId)}: ${errText(e)}`, "error")
+    }
+  }
+
+  async addAccount(label: string) {
+    try {
+      const res = await this.bridge.request("account_add", { label }, 30_000)
+      this.setAccounts(res.accounts)
+      this.toast(`Added account "${res.account.label}"`, "success")
+      await this.switchAccount(res.account.id)
+      this.askLogin(res.account.id)
+    } catch (e) {
+      this.toast(errText(e), "error")
+    }
+  }
+
+  async login(accountId = this.s.activeAccountId) {
     if (this.s.loginBusy) return
+    if (accountId !== this.s.activeAccountId) await this.switchAccount(accountId)
     this.store.set({ loginBusy: true, phaseDetail: "Reading your muse.ai login from the browser…" })
     try {
-      const res = await this.bridge.request("login", {}, 180_000)
+      const res = await this.bridge.request("login", { account_id: accountId }, 180_000)
+      this.setAccounts(res.accounts, accountId)
       if (res.ok) {
-        this.toast("Signed in", "success")
+        this.toast(`Signed in to ${this.accountLabel(accountId)}`, "success")
         this.store.set({ loginBusy: false, overlay: null })
-        if (this.s.phase !== "ready") await this.boot()
+        if (this.s.phase !== "ready") await this.boot(accountId)
+        else await this.switchAccount(accountId, { force: true })
       } else {
         const last = res.log.trim().split("\n").filter(Boolean).slice(0, 3).join(" ")
         this.store.set({ loginBusy: false, phaseDetail: last || "Could not read a muse.ai login." })
@@ -188,54 +368,58 @@ export class Controller {
     }
   }
 
-  askLogin() {
+  askLogin(accountId = this.s.activeAccountId) {
+    const label = this.accountLabel(accountId)
     this.setOverlay({
       kind: "confirm",
-      title: "Your muse.ai login expired",
-      body: "Read a fresh login from your browser now? Log in at muse.ai first if you signed out there.",
+      title: `${label}: muse.ai login expired`,
+      body: "Read a fresh login from your browser now? Log in at muse.ai first if you signed out there. With several accounts, use the browser profile that holds this account.",
       confirm: "Sign in",
-      run: () => this.login(),
+      run: () => this.login(accountId),
     })
   }
 
   async refreshSessions() {
+    const accountId = this.s.activeAccountId
     this.store.set((s) => ({ sessions: { ...s.sessions, status: s.sessions.data ? "ready" : "loading" } }))
     try {
-      const res = await this.bridge.request("sessions", { archived: false })
+      const res = await this.request("sessions", { archived: false })
+      if (accountId !== this.s.activeAccountId) return
       const idx = res.sessions.findIndex((x) => (x.session_id ?? null) === (this.s.chat.session_id ?? null))
       this.store.set((s) => ({
         sessions: { status: "ready", data: res.sessions, at: Date.now() },
         sidebarIndex: s.focus === "sidebar" ? Math.min(s.sidebarIndex, Math.max(0, res.sessions.length - 1)) : Math.max(0, idx),
       }))
     } catch (e) {
+      if (accountId !== this.s.activeAccountId) return
       this.store.set((s) => ({ sessions: { ...s.sessions, status: "error", error: errText(e) } }))
     }
   }
 
-  async openChat(chat: Chat, opts: { quiet?: boolean } = {}) {
+  async openChat(chat: Chat, opts: { quiet?: boolean; keepView?: boolean } = {}) {
     if (!chat.session_id) chat = { session_id: null, title: "main chat" }
+    const accountId = this.s.activeAccountId
     const same = (chat.session_id ?? null) === (this.s.chat.session_id ?? null) && this.s.messages.length > 0
+    const view = opts.keepView ? this.s.view : "chat"
     this.store.set({
       chat,
       historyLoading: !same,
       messages: same ? this.s.messages : [],
-      draft: null,
-      thinkingSince: null,
-      awaiting: false,
-      pending: [],
-      quote: null,
+      ...(same ? {} : { draft: null, thinkingSince: null, awaiting: false, pending: [], quote: null }),
       files: { status: "idle" },
-      view: "chat",
-      focus: "composer",
+      view,
+      focus: view === "chat" ? "composer" : "list",
     })
     try {
-      const res = await this.bridge.request("open", { session_id: chat.session_id, title: chat.title, limit: HISTORY })
+      const res = await this.request("open", { session_id: chat.session_id, title: chat.title, limit: HISTORY })
+      if (accountId !== this.s.activeAccountId) return
       if ((this.s.chat.session_id ?? null) !== (res.chat.session_id ?? null)) return
       this.store.set((s) => ({ chat: res.chat, messages: mergeMessages(s.messages, res.messages), historyLoading: false }))
       const idx = (this.s.sessions.data ?? []).findIndex((x) => (x.session_id ?? null) === (res.chat.session_id ?? null))
       if (idx >= 0) this.store.set({ sidebarIndex: idx })
       if (!opts.quiet) this.markSeen(res.chat.session_id)
     } catch (e) {
+      if (accountId !== this.s.activeAccountId) return
       this.store.set({ historyLoading: false })
       if (e instanceof BridgeError && e.kind === "not_found" && chat.session_id) {
         this.toast(`"${chat.title}" was deleted. Back to your main chat.`, "error")
@@ -257,11 +441,13 @@ export class Controller {
   }
 
   async loadOlder() {
+    const accountId = this.s.activeAccountId
     const first = this.s.messages[0]
     if (!first || this.s.historyLoading) return
     this.store.set({ historyLoading: true })
     try {
-      const res = await this.bridge.request("history", { limit: HISTORY, before_seq: first.seq })
+      const res = await this.request("history", { limit: HISTORY, before_seq: first.seq })
+      if (accountId !== this.s.activeAccountId) return
       this.store.set((s) => ({ messages: mergeMessages(s.messages, res.messages), historyLoading: false }))
       if (!res.messages.length) this.toast("That's the beginning of this chat.")
     } catch (e) {
@@ -276,7 +462,7 @@ export class Controller {
     this.voiceAttempt = attempt
     this.store.set({ voiceCall: "connecting" })
     try {
-      await this.bridge.request("voice_call_start", { attempt_id: attempt }, 60_000)
+      await this.request("voice_call_start", { attempt_id: attempt }, 60_000)
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "timeout") {
         if (this.voiceAttempt === attempt) void this.stopVoiceCall()
@@ -295,7 +481,7 @@ export class Controller {
     const before = this.s.voiceCall
     this.store.set({ voiceCall: "ending" })
     try {
-      const r = await this.bridge.request("voice_call_stop", { attempt_id: attempt }, 15_000)
+      const r = await this.request("voice_call_stop", { attempt_id: attempt }, 15_000)
       // The call may have ended on its own while the request was in flight.
       if (!r.stopping) this.endVoiceCall(attempt)
     } catch (e) {
@@ -351,7 +537,7 @@ export class Controller {
       awaiting: true,
     }))
     try {
-      await this.bridge.request("send", replyTo ? { text, in_reply_to: replyTo } : { text })
+      await this.request("send", replyTo ? { text, in_reply_to: replyTo } : { text })
     } catch (e) {
       this.store.set((s) => ({
         pending: s.pending.map((p) => (p.key === key ? { ...p, failed: true } : p)),
@@ -377,7 +563,7 @@ export class Controller {
     const id = this.recordingId = crypto.randomUUID()
     this.store.set({ dictation: "starting", dictationPartial: "" })
     try {
-      await this.bridge.request("dictation_start", { recording_id: id }, 15_000)
+      await this.request("dictation_start", { recording_id: id }, 15_000)
     } catch (e) {
       if (this.recordingId !== id) return
       this.cancelDictation(id)
@@ -391,7 +577,7 @@ export class Controller {
     if (this.s.dictation !== "recording") return this.cancelDictation(id)
     this.store.set({ dictation: "stopping" })
     try {
-      await this.bridge.request("dictation_stop", { recording_id: id }, 15_000)
+      await this.request("dictation_stop", { recording_id: id }, 15_000)
       if (this.recordingId !== id) return
       this.dictationTimer = setTimeout(() => {
         this.cancelDictation(id)
@@ -412,36 +598,42 @@ export class Controller {
 
   private cancelDictation(id: string) {
     this.resetDictation()
-    void this.bridge.request("dictation_stop", { recording_id: id, cancel: true }, 15_000).catch(() => {})
+    void this.request("dictation_stop", { recording_id: id, cancel: true }, 15_000).catch(() => {})
   }
 
-  private applyApprovals(pending: Approval[], autoOpen = false) {
+  private applyApprovals(pending: Approval[], accountId = this.s.activeAccountId, autoOpen = false) {
+    const label = this.accountLabel(accountId)
+    const tagged = pending.map((a) => ({ ...a, account_id: accountId, account_label: label }))
     this.store.set((s) => {
-      const previous = new Map(s.approvals.map((a) => [a.id, a]))
+      const others = s.approvals.filter((a) => (a.account_id ?? s.activeAccountId) !== accountId)
+      const previous = new Map(s.approvals.map((a) => [`${a.account_id ?? ""}:${a.id}`, a]))
       const now = Date.now()
       // Keep identity across identical refreshes. A changed card is a new review snapshot.
-      const approvals = pending.filter((a) => !approvalExpired(a, now)).map((a) => {
-        const old = previous.get(a.id)
+      const mine = tagged.filter((a) => !approvalExpired(a, now)).map((a) => {
+        const old = previous.get(`${accountId}:${a.id}`)
         return old && sameApproval(old, a) ? old : a
       })
+      const approvals = [...others, ...mine]
       const next: Partial<State> = { approvals }
       if (s.overlay?.kind === "approvals" && approvals.length === 0) next.overlay = null
-      else if (autoOpen && !s.overlay && approvals.some((a) => !previous.has(a.id))) next.overlay = { kind: "approvals" }
+      else if (autoOpen && !s.overlay && mine.some((a) => !previous.has(`${accountId}:${a.id}`))) {
+        next.overlay = { kind: "approvals" }
+      }
       return next
     })
   }
 
   async refreshApprovals() {
     try {
-      const res = await this.bridge.request("approvals", {})
-      this.applyApprovals(Array.isArray(res.pending) ? res.pending : [])
+      const res = await this.request("approvals", {})
+      this.applyApprovals(Array.isArray(res.pending) ? res.pending : [], this.s.activeAccountId)
     } catch (e) {
       this.toast(`Could not refresh approvals: ${errText(e)}`, "error")
     }
   }
 
   async decideApproval(a: Approval, option: ApprovalOption) {
-    const latest = this.s.approvals.find((x) => x.id === a.id)
+    const latest = this.s.approvals.find((x) => x.id === a.id && x.account_id === a.account_id)
     if (!latest || approvalExpired(latest)) {
       this.toast("That approval is no longer waiting.", "info")
       return
@@ -452,10 +644,15 @@ export class Controller {
     }
     try {
       await this.bridge.request("approval_decide", {
+        account_id: a.account_id ?? this.s.activeAccountId,
         id: a.id, decision: option.kind, revision: a.revision,
         ...(option.scope ? { scope: option.scope } : {}),
       })
-      this.applyApprovals(this.s.approvals.filter((x) => x !== a))
+      this.store.set((s) => ({ approvals: s.approvals.filter((x) => x !== a) }))
+      if (a.account_id) {
+        const left = this.s.approvals.filter((x) => x.account_id === a.account_id).length
+        this.patchAccount(a.account_id, { approvals: left })
+      }
       this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "not_found") this.toast("That approval is no longer waiting.", "info")
@@ -521,6 +718,18 @@ export class Controller {
       case "login":
         this.login()
         return true
+      case "accounts":
+        this.store.set({ sidebarPeek: true, focus: "sidebar" })
+        void this.refreshAccounts()
+        return true
+      case "account": {
+        const rows = this.s.accounts
+        const target = rows[Number(arg) - 1] ??
+          rows.find((a) => a.id === arg || a.label.toLowerCase() === arg.toLowerCase())
+        if (target) void this.switchAccount(target.id)
+        else this.toast(`Accounts: ${rows.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`)
+        return true
+      }
       case "help":
       case "?":
         this.setOverlay({ kind: "help" })
@@ -538,7 +747,7 @@ export class Controller {
 
   async newChat(title?: string) {
     try {
-      const res = await this.bridge.request("new_chat", { title: title || undefined })
+      const res = await this.request("new_chat", { title: title || undefined })
       this.toast(`Started "${res.chat.title}"`, "success")
       await this.openChat(res.chat)
       this.refreshSessions()
@@ -563,7 +772,7 @@ export class Controller {
 
   async sessionOp(op: "rename" | "pin" | "unpin" | "archive" | "unarchive" | "delete", sessionId: string, title?: string) {
     try {
-      await this.bridge.request("session_op", { op, session_id: sessionId, title })
+      await this.request("session_op", { op, session_id: sessionId, title })
       const verb = { rename: "Renamed", pin: "Pinned", unpin: "Unpinned", archive: "Archived", unarchive: "Restored", delete: "Deleted" }[op]
       if (op === "archive") {
         this.archived = { sid: sessionId, until: Date.now() + 10_000 }
@@ -590,6 +799,7 @@ export class Controller {
   }
 
   async loadView(view: View, force = false) {
+    const accountId = this.s.activeAccountId
     const key = view as Exclude<View, "chat">
     if (view === "chat") return
     const cur = this.s[key] as any
@@ -597,16 +807,17 @@ export class Controller {
     this.store.set({ [key]: { ...cur, status: "loading" } } as any)
     try {
       let data: any
-      if (view === "feed") data = (await this.bridge.request("feed", { limit: 50 })).units
-      else if (view === "goals") data = (await this.bridge.request("goals", {})).goals
-      else if (view === "ideas") data = (await this.bridge.request("ideas", {})).ideas
+      if (view === "feed") data = (await this.request("feed", { limit: 50 })).units
+      else if (view === "goals") data = (await this.request("goals", {})).goals
+      else if (view === "ideas") data = (await this.request("ideas", {})).ideas
       else if (view === "tasks") {
-        const [t, r] = await Promise.all([this.bridge.request("tasks", {}), this.bridge.request("task_runs", { limit: 10 })])
+        const [t, r] = await Promise.all([this.request("tasks", {}), this.request("task_runs", { limit: 10 })])
         data = { tasks: t.tasks, runs: r.runs }
       } else if (view === "mail") {
-        const m = await this.bridge.request("email", {})
+        const m = await this.request("email", {})
         data = { mailbox: m.mailbox, threads: m.threads }
-      } else if (view === "files") data = (await this.bridge.request("files", { limit: 200 })).files
+      } else if (view === "files") data = (await this.request("files", { limit: 200 })).files
+      if (accountId !== this.s.activeAccountId) return
       this.store.set((s) => {
         const patch: Partial<State> = { [key]: { status: "ready", data, at: Date.now() } } as any
         if (view === "tasks" && s.tasks.data) {
@@ -631,6 +842,7 @@ export class Controller {
         return patch
       })
     } catch (e) {
+      if (accountId !== this.s.activeAccountId) return
       const off = e instanceof BridgeError && (e.code?.endsWith("_not_enabled") === true || (view === "mail" && e.code === "emailMailboxNotFound"))
       this.store.set({ [key]: { ...cur, status: "error", error: errText(e), off } } as any)
       if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
@@ -657,7 +869,7 @@ export class Controller {
       }))
     mark(reaction)
     try {
-      await this.bridge.request("feed_react", { unit, reaction })
+      await this.request("feed_react", { unit, reaction })
       this.toast(reaction === "love" ? "Loved it ♥" : reaction === "like" ? "Liked" : "Got it, less like this", "success")
     } catch (e) {
       mark(prev)
@@ -667,7 +879,7 @@ export class Controller {
 
   async runIdea(id: string, title: string) {
     try {
-      await this.bridge.request("idea_exec", { id })
+      await this.request("idea_exec", { id })
       this.toast(`Your Muse is on it: ${title}`, "success")
       this.go("chat")
     } catch (e) {
@@ -683,7 +895,7 @@ export class Controller {
     const pause = task.enabled !== false
     const label = task.title || task.id
     try {
-      await this.bridge.request(pause ? "task_pause" : "task_resume", { id: task.id })
+      await this.request(pause ? "task_pause" : "task_resume", { id: task.id })
       this.toast(pause ? `Paused ${label}` : `Resumed ${label}`, "success")
       await this.loadView("tasks", true)
     } catch (e) {
@@ -705,7 +917,7 @@ export class Controller {
   async download(path: string) {
     this.toast("Downloading…")
     try {
-      const res = await this.bridge.request("download", { path }, 300_000)
+      const res = await this.request("download", { path }, 300_000)
       const row = res.rows[0]
       if (!row) return
       if (row.error) this.toast(`Download failed: ${row.error}`, "error")
@@ -719,7 +931,7 @@ export class Controller {
   async openMailThread(id: string) {
     this.store.set({ mailThread: { status: "loading", id } })
     try {
-      const res = await this.bridge.request("email_thread", { id })
+      const res = await this.request("email_thread", { id })
       this.store.set({ mailThread: { status: "ready", id, data: res.messages, at: Date.now() } })
     } catch (e) {
       this.store.set({ mailThread: { status: "error", id, error: errText(e) } })

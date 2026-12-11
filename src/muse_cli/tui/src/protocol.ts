@@ -1,6 +1,22 @@
-export type Chat = { session_id: string | null; title: string }
+export type Chat = { session_id: string | null; title: string; account_id?: string }
+
+export type Account = {
+  id: string
+  label: string
+  status: "signed_in" | "signed_out" | "unknown"
+  connection?: ConnectionState
+  connection_detail?: string | null
+  vm_id?: string | null
+  identity_name?: string | null
+  has_cookies?: boolean
+  unread?: number
+  approvals?: number
+  thinking?: boolean
+  active?: boolean
+}
 
 export type Session = {
+  account_id?: string
   session_id: string | null
   title: string
   is_thread: boolean
@@ -117,6 +133,8 @@ export type ApprovalDetail = { label: string; value: string }
 
 /** A pending approval from the sentinel service (what the agent wants to do). */
 export type Approval = {
+  account_id?: string
+  account_label?: string
   id: string
   session_id: string | null
   title: string
@@ -130,59 +148,64 @@ export type Approval = {
 
 export type Events = {
   ready: { version: string; demo: boolean }
-  connection: { state: ConnectionState; detail?: string }
-  message: { session_id: string | null; message: Message }
-  draft: { session_id: string | null; message: Message }
-  thinking: { session_id: string | null; since_ms: number }
-  idle: { session_id: string | null; replied: boolean }
-  unread: unknown
-  approvals: { pending: Approval[] }
-  dictation: { recording_id: string } & (
+  connection: { account_id?: string; state: ConnectionState; detail?: string }
+  message: { account_id?: string; session_id: string | null; message: Message }
+  draft: { account_id?: string; session_id: string | null; message: Message }
+  thinking: { account_id?: string; session_id: string | null; since_ms: number }
+  idle: { account_id?: string; session_id: string | null; replied: boolean }
+  unread: { account_id?: string; [key: string]: unknown }
+  approvals: { account_id?: string; pending: Approval[] }
+  dictation: { account_id?: string; recording_id: string } & (
     | { state: "installing" }
     | { state: "recording" }
     | { state: "partial" | "done"; text: string }
     | { state: "error"; message: string; kind: "auth" | "dictation" }
   )
-  voice_call: { attempt_id: string } & (
+  voice_call: { account_id?: string; attempt_id: string } & (
     | { state: "connecting" | "installing" | "active" }
     | { state: "ended"; reason: string }
     | { state: "error"; message: string; kind?: "auth" }
   )
-  log: { level: string; text: string }
+  log: { account_id?: string; level: string; text: string }
   exit: { code: number | null; reason: string }
 }
 
+type A = { account_id?: string }
+
 export type Methods = {
-  connect: [{}, { vm_id?: string; chat: Chat; identity?: any }]
-  login: [{}, { ok: boolean; log: string }]
-  sessions: [{ archived?: boolean }, { sessions: Session[] }]
-  open: [{ session_id: string | null; title: string; limit?: number }, { chat: Chat; messages: Message[] }]
-  history: [{ limit?: number; before_seq?: number }, { messages: Message[] }]
-  send: [{ text: string; in_reply_to?: string }, { sent: boolean; baseline: number }]
-  new_chat: [{ title?: string }, { chat: Chat }]
-  session_op: [{ op: string; session_id: string; title?: string }, any]
-  status: [{}, { vm_id?: string; sessions?: number; unread?: any; identity?: any }]
-  feed: [{ limit?: number }, { units: FeedUnit[] }]
-  feed_react: [{ unit: string; reaction: string }, any]
-  goals: [{}, { goals: Goal[] }]
-  goal: [{ id: string }, any]
-  ideas: [{}, { ideas: Idea[] }]
-  idea: [{ id: string }, any]
-  idea_exec: [{ id: string }, any]
-  tasks: [{}, { tasks: Task[] }]
-  task_runs: [{ job?: string; limit?: number }, { runs: TaskRun[] }]
-  task_pause: [{ id: string }, any]
-  task_resume: [{ id: string }, any]
-  email: [{}, { mailbox?: any; threads: MailThread[] }]
-  email_thread: [{ id: string }, { messages: MailMessage[] }]
-  files: [{ limit?: number }, { files: ChatFile[] }]
-  download: [{ path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
-  approvals: [{}, { pending: Approval[] }]
-  approval_decide: [{ id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
-  dictation_start: [{ recording_id: string }, { starting: boolean }]
-  dictation_stop: [{ recording_id: string; cancel?: boolean }, { stopping: boolean }]
-  voice_call_start: [{ attempt_id: string }, null]
-  voice_call_stop: [{ attempt_id: string }, { stopping: boolean }]
-  ping: [{}, { pong: boolean }]
-  shutdown: [{}, {}]
+  connect: [A, { account_id?: string; account_label?: string; vm_id?: string; chat: Chat; identity?: any; accounts?: Account[]; active_account_id?: string; auth_error?: string; connection_error?: string }]
+  accounts: [{}, { accounts: Account[]; active_account_id: string }]
+  account_check: [A, { id: string; label: string; status: string; vm_id?: string | null; identity?: any; error?: string | null; accounts?: Account[]; active_account_id?: string }]
+  account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
+  login: [A, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
+  sessions: [A & { archived?: boolean }, { sessions: Session[] }]
+  open: [A & { session_id: string | null; title: string; limit?: number }, { chat: Chat; messages: Message[] }]
+  history: [A & { limit?: number; before_seq?: number }, { messages: Message[] }]
+  send: [A & { text: string; in_reply_to?: string }, { sent: boolean; baseline: number }]
+  new_chat: [A & { title?: string }, { chat: Chat }]
+  session_op: [A & { op: string; session_id: string; title?: string }, any]
+  status: [A, { vm_id?: string; sessions?: number; unread?: any; identity?: any }]
+  feed: [A & { limit?: number }, { units: FeedUnit[] }]
+  feed_react: [A & { unit: string; reaction: string }, any]
+  goals: [A, { goals: Goal[] }]
+  goal: [A & { id: string }, any]
+  ideas: [A, { ideas: Idea[] }]
+  idea: [A & { id: string }, any]
+  idea_exec: [A & { id: string }, any]
+  tasks: [A, { tasks: Task[] }]
+  task_runs: [A & { job?: string; limit?: number }, { runs: TaskRun[] }]
+  task_pause: [A & { id: string }, any]
+  task_resume: [A & { id: string }, any]
+  email: [A, { mailbox?: any; threads: MailThread[] }]
+  email_thread: [A & { id: string }, { messages: MailMessage[] }]
+  files: [A & { limit?: number }, { files: ChatFile[] }]
+  download: [A & { path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
+  approvals: [A, { pending: Approval[] }]
+  approval_decide: [A & { id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
+  dictation_start: [A & { recording_id: string }, { starting: boolean }]
+  dictation_stop: [A & { recording_id: string; cancel?: boolean }, { stopping: boolean }]
+  voice_call_start: [A & { attempt_id: string }, null]
+  voice_call_stop: [A & { attempt_id: string }, { stopping: boolean }]
+  ping: [A, { pong: boolean }]
+  shutdown: [A, {}]
 }

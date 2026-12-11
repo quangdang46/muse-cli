@@ -254,7 +254,7 @@ class FramingTest(unittest.TestCase):
         b, *_ = make()
         out = self.run_lines(b, ["not json", '{"id": 1, "method": "nope"}',
                                  '{"id": 2, "method": "ping", "params": [1]}',
-                                 '{"id": 3, "method": "send", "params": {"text": "hi"}}',
+                                 '{"id": 3, "method": "send", "params": {}}',
                                  '{"id": 4, "method": "session_op", "params": {"op": "zap"}}'])
         self.assertEqual([o["id"] for o in out], [None, 1, 2, 3, 4])
         self.assertTrue(all(o["error"]["kind"] == "bad_request" for o in out))
@@ -557,7 +557,7 @@ class LoginTest(unittest.TestCase):
             sys.exit(1)
         b.run_login = fail
         res = b.dispatch("login", {})
-        self.assertEqual(res, {"ok": False, "log": "cookie export failed.\n"})
+        self.assertEqual(res, {"ok": False, "log": "cookie export failed.\n", "account_id": "default"})
 
     def test_success_reconnects(self):
         b, *_ = make()

@@ -78,6 +78,25 @@ describe("App", () => {
     expect(fake.sent.find((r) => r.method === "send")?.params.text).toBe("ping")
   })
 
+  test("composer drafts stay with their account when switching", async () => {
+    const { setup: s, frame, store, ctl } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    expect(store.get().activeAccountId).toBe("personal")
+    await s.mockInput.typeText("personal draft xyz")
+    await frame((x) => x.includes("personal draft xyz"))
+
+    await ctl.switchAccount("work")
+    const work = await frame((x) => store.get().activeAccountId === "work" && x.includes("Message your Muse"))
+    expect(work).not.toContain("personal draft xyz")
+    await s.mockInput.typeText("work draft abc")
+    await frame((x) => x.includes("work draft abc"))
+
+    await ctl.switchAccount("personal")
+    const back = await frame((x) => store.get().activeAccountId === "personal" && x.includes("personal draft xyz"))
+    expect(back).not.toContain("work draft abc")
+    expect(store.get().composerDrafts).toEqual({ personal: "personal draft xyz", work: "work draft abc" })
+  })
+
   test("Ctrl+K opens the palette and Esc closes it", async () => {
     const { setup: s, frame, store } = await mount()
     await frame((x) => x.includes("Message your Muse"))
@@ -108,7 +127,7 @@ describe("App", () => {
     await frame((x) => x.includes("Your morning edition"))
     await s.mockInput.typeText("l")
     await frame((x) => x.includes("liked"))
-    expect(fake.sent.find((r) => r.method === "feed_react")?.params).toEqual({ unit: "u1", reaction: "like" })
+    expect(fake.sent.find((r) => r.method === "feed_react")?.params).toEqual({ account_id: "personal", unit: "u1", reaction: "like" })
     expect(store.get().view).toBe("feed")
   })
 
@@ -343,7 +362,7 @@ describe("App", () => {
     s.mockInput.pressEnter()
     await frame(() => fake.sent.some((r) => r.method === "send"))
     expect(fake.sent.find((r) => r.method === "send")?.params)
-      .toEqual({ text: "back to composing", in_reply_to: "assistant-13" })
+      .toEqual({ account_id: "personal", text: "back to composing", in_reply_to: "assistant-13" })
   })
 
   test("an echo with the same text but a different quote leaves the failed send", async () => {
@@ -372,9 +391,9 @@ describe("App", () => {
     await frame(() => fake.sent.filter((r) => r.method === "send").length === 4)
     expect(store.get().quote).toBeNull()
     expect(fake.sent.filter((r) => r.method === "send").slice(1).map((r) => r.params)).toEqual([
-      { text: "quick reply" },
-      { text: "retry me", in_reply_to: "assistant-11" },
-      { text: "composed reply", in_reply_to: "assistant-13" },
+      { account_id: "personal", text: "quick reply" },
+      { account_id: "personal", text: "retry me", in_reply_to: "assistant-11" },
+      { account_id: "personal", text: "composed reply", in_reply_to: "assistant-13" },
     ])
   })
 
@@ -631,7 +650,7 @@ describe("App", () => {
     s.mockInput.pressEnter()
     await frame(() => fake.sent.some((r) => r.method === "send"))
     expect(fake.sent.find((r) => r.method === "send")?.params)
-      .toEqual({ text: "which one?", in_reply_to: "assistant-13" })
+      .toEqual({ account_id: "personal", text: "which one?", in_reply_to: "assistant-13" })
   })
 
   test("a pending approval opens the picker with every server option", async () => {
@@ -668,7 +687,7 @@ describe("App", () => {
     expect(store.get().approvals).toHaveLength(0)
     expect(store.get().overlay).toBeNull()
     const call = fake.sent.find((r: any) => r.method === "approval_decide")
-    expect(call?.params).toEqual({ id: "ap-1", decision: "deny", revision: 4 })
+    expect(call?.params).toEqual({ account_id: "personal", id: "ap-1", decision: "deny", revision: 4 })
   })
 
   const approvalChanges: [string, (a: Approval) => Approval, (frame: string) => boolean][] = [
@@ -705,7 +724,7 @@ describe("App", () => {
     s.mockInput.pressEnter()
     await frame((x) => x.includes("Approved"))
     expect(fake.sent.find((r) => r.method === "approval_decide")?.params)
-      .toEqual({ id: original.id, decision: "allow_once", revision: change(original).revision })
+      .toEqual({ account_id: "personal", id: original.id, decision: "allow_once", revision: change(original).revision })
   })
 
   test("controller rejects a stale snapshot even before the overlay repaints", async () => {
@@ -838,7 +857,7 @@ describe("App", () => {
     await frame((x) => x.includes("On call"))
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
     fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
-    await frame((x) => x.includes("Your muse.ai login expired"))
+    await frame((x) => x.includes("muse.ai login expired"))
     expect(store.get().overlay?.kind).toBe("confirm")
     expect(store.get().voiceCall).toBe("idle")
   })

@@ -35,16 +35,18 @@ HELP = """Commands:
   /exit           quit (Ctrl+C works too)"""
 
 
-def load_state():
+def load_state(path=None):
     try:
-        return json.load(open(STATE))
+        return json.load(open(path or STATE))
     except (OSError, ValueError):
         return {"session_id": None, "title": "main chat"}
 
 
-def save_state(st):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    json.dump(st, open(STATE, "w"), indent=2)
+def save_state(st, path=None):
+    path = path or STATE
+    os.makedirs(os.path.dirname(path) or CONFIG_DIR, exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump(st, fh, indent=2)
 
 
 def is_not_found(err):
@@ -55,9 +57,9 @@ def is_not_found(err):
 
 
 class Chat:
-    def __init__(self):
-        self.cfg = load_config()
-        self.st = load_state()
+    def __init__(self, account=None):
+        self.cfg = load_config(account)
+        self.st = load_state(self.cfg.get("chat_file"))
         self.gw = connect(self.cfg)
         self.listing = []
         self.parser = build_parser()
@@ -175,7 +177,11 @@ class Chat:
 
     def switch(self, session_id, title):
         self.st = {"session_id": session_id, "title": title}
-        save_state(self.st)
+        chat_file = getattr(self, "cfg", {}).get("chat_file")
+        if chat_file:
+            save_state(self.st, chat_file)
+        else:
+            save_state(self.st)
         print(f"Now in: {title}")
         self.show_history(3)
 
@@ -252,7 +258,7 @@ class Chat:
         elif cmd == "/history" and (not arg or arg.isdigit()):
             self.show_history(int(arg) if arg.isdigit() else 10)
         elif cmd == "/login":
-            if login():
+            if login(getattr(self, "cfg", {}).get("account_id")):
                 self.reconnect()
                 print("Signed in.")
         elif self.run_cli(line):
@@ -261,33 +267,42 @@ class Chat:
             print("Unknown command. Type /help.")
 
 
-def login():
+def login(account=None):
     """Re-run `auth export`; True when fresh cookies were saved."""
+    import argparse
     try:
-        cmd_auth_export(None)
+        cmd_auth_export(argparse.Namespace(account_target=account))
         return True
     except SystemExit:
         return False
 
 
-def start():
+def start(account=None):
     try:
-        return Chat()
+        return Chat(account)
     except AuthError as e:
         print(f"Can't sign in to muse.ai: {e}")
-        if login():
-            return Chat()
+        if login(account):
+            return Chat(account)
         raise
 
 
-def cmd_chat(_args):
+def cmd_chat(args):
+    account = getattr(args, "muse_account", None)
+    # Peek at the account's history file before connecting.
+    from .cli import load_config as _load
+    try:
+        histfile = _load(account).get("history_file") or HISTFILE
+    except Exception:
+        histfile = HISTFILE
     if readline is not None:
         try:
-            readline.read_history_file(HISTFILE)
+            readline.read_history_file(histfile)
         except OSError:
             pass
-    chat = start()
-    print(f"Muse chat, in: {chat.st['title']}. Type /help for commands, /exit to quit.")
+    chat = start(account)
+    print(f"Muse chat [{getattr(chat, 'cfg', {}).get('account_label', 'default')}], "
+          f"in: {chat.st['title']}. Type /help for commands, /exit to quit.")
     try:
         chat.show_history(3)
     except GatewayError as e:
@@ -329,9 +344,9 @@ def cmd_chat(_args):
     finally:
         if readline is not None:
             try:
-                os.makedirs(CONFIG_DIR, exist_ok=True)
+                os.makedirs(os.path.dirname(histfile) or CONFIG_DIR, exist_ok=True)
                 readline.set_history_length(1000)
-                readline.write_history_file(HISTFILE)
+                readline.write_history_file(histfile)
             except OSError:
                 pass
         chat.gw.close()

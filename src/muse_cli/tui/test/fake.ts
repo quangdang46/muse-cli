@@ -42,18 +42,32 @@ export function fakeData() {
   return { sessions, messages }
 }
 
-export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[]) => void } {
-  const data = fakeData()
+export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
+  const accounts = [
+    { id: "personal", label: "Personal", status: "signed_in", connection: "online", unread: 2, approvals: 0, thinking: false },
+    { id: "work", label: "Work", status: "signed_in", connection: "online", unread: 1, approvals: 0, thinking: false },
+  ]
+  const byAccount: Record<string, ReturnType<typeof fakeData>> = { personal: fakeData(), work: fakeData() }
+  byAccount.work!.sessions[1] = { ...byAccount.work!.sessions[1]!, session_id: "s-sprint", title: "Sprint board", unread: 1 }
+  byAccount.work!.messages.main = [
+    msg(210, "user", "Standup notes?", 20),
+    msg(211, "assistant", "Work main chat: the sprint board is green.", 19),
+  ]
+  byAccount.work!.messages["s-sprint"] = [msg(220, "assistant", "Sprint board updated.", 10)]
+  let accountId = "personal"
+  const data = () => byAccount[accountId] ?? byAccount.personal!
+  const activeByAccount: Record<string, string | null> = { personal: null, work: null }
   let active: string | null = null
   let seq = 100
   const lineCbs: ((l: string) => void)[] = []
   const closeCbs: ((c: number | null) => void)[] = []
   const sent: any[] = []
-  const approvals: any[] = []
+  const approvalsByAccount: Record<string, any[]> = { personal: [], work: [] }
+  const approvals = () => approvalsByAccount[accountId] ?? []
   let calling: string | null = null
   const delay = opts.delayMs ?? 5
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
-  const emitApprovals = () => emit({ event: "approvals", data: { pending: approvals } })
+  const emitApprovals = (id = accountId) => emit({ event: "approvals", data: { account_id: id, pending: approvalsByAccount[id] ?? [] } })
   const key = () => active ?? "main"
   let authed = !opts.authFails
   let failSend = opts.failFirstSend
@@ -62,23 +76,44 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
 
   function handle(method: string, params: any): any {
+    if (params?.account_id && byAccount[params.account_id]) {
+      accountId = params.account_id
+      active = activeByAccount[accountId] ?? null
+    }
+    const acct = accountId
     switch (method) {
       case "connect":
-        if (!authed) throw { kind: "auth", message: "no cookies at ~/.config/muse-cli/cookies.txt" }
-        return { vm_id: "vm-test", chat: { session_id: null, title: "main chat" }, identity: { name: "Test" } }
+        if (!authed) return { account_id: acct, vm_id: null, chat: { session_id: null, title: "main chat" },
+          identity: null, accounts: [accounts[0]], active_account_id: acct,
+          auth_error: "no cookies at ~/.config/muse-cli/cookies.txt" }
+        return { account_id: acct, vm_id: `vm-${acct}`, chat: { session_id: active, title: "main chat" },
+          identity: { name: acct === "work" ? "Work Muse" : "Test" },
+          accounts: accounts.map((a) => ({ ...a, active: a.id === acct })), active_account_id: acct }
+      case "accounts":
+        return { accounts, active_account_id: accountId }
+      case "account_add": {
+        const id = String(params.label).toLowerCase().replace(/[^a-z0-9]+/g, "-")
+        if (!byAccount[id]) {
+          byAccount[id] = fakeData()
+          approvalsByAccount[id] = []
+          accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", unread: 0, approvals: 0, thinking: false })
+        }
+        return { account: accounts.find((a) => a.id === id), accounts, active_account_id: accountId }
+      }
       case "login":
         authed = true
-        return { ok: true, log: "saved 4 muse.ai cookies" }
+        return { ok: true, log: "saved 4 muse.ai cookies", account_id: acct, accounts, active_account_id: acct }
       case "sessions":
-        return { sessions: data.sessions }
+        return { sessions: data().sessions }
       case "open": {
         active = params.session_id ?? null
-        const s = data.sessions.find((x) => (x.session_id ?? null) === active)
+        activeByAccount[acct] = active
+        const s = data().sessions.find((x) => (x.session_id ?? null) === active)
         if (!s && active) throw { kind: "not_found", message: "session not found", status: 404 }
-        return { chat: { session_id: active, title: s?.title ?? "main chat" }, messages: data.messages[key()] ?? [] }
+        return { chat: { session_id: active, title: s?.title ?? "main chat" }, messages: data().messages[key()] ?? [] }
       }
       case "history": {
-        const list = data.messages[key()] ?? []
+        const list = data().messages[key()] ?? []
         return { messages: list.filter((m) => params.before_seq == null || m.seq < params.before_seq) }
       }
       case "send": {
@@ -88,13 +123,13 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         }
         const sid = active
         const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now(), reply_to: params.in_reply_to ?? null }
-        ;(data.messages[key()] ??= []).push(user)
+        ;(data().messages[key()] ??= []).push(user)
         const reply = `You said **${params.text}**. Here's a list:\n\n- one\n- two`
         const id = `assistant-${++seq}`
         const replySeq = seq
         setTimeout(() => {
-          emit({ event: "message", data: { session_id: sid, message: user } })
-          emit({ event: "thinking", data: { session_id: sid, since_ms: Date.now() } })
+          emit({ event: "message", data: { account_id: acct, session_id: sid, message: user } })
+          emit({ event: "thinking", data: { account_id: acct, session_id: sid, since_ms: Date.now() } })
         }, delay)
         const words = reply.split(/(?<= )/)
         let acc = ""
@@ -102,30 +137,30 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         words.forEach((w, i) => {
           setTimeout(() => {
             acc += w
-            emit({ event: "draft", data: { session_id: sid, message: { ...msg(replySeq, "assistant", acc, 0), id, final: false, at_ms: Date.now() } } })
+            emit({ event: "draft", data: { account_id: acct, session_id: sid, message: { ...msg(replySeq, "assistant", acc, 0), id, final: false, at_ms: Date.now() } } })
           }, delay * 2 + step * (i + 1))
         })
         setTimeout(() => {
           const final = { ...msg(replySeq, "assistant", reply, 0), id, at_ms: Date.now() }
-          ;(data.messages[sid ?? "main"] ??= []).push(final)
-          emit({ event: "message", data: { session_id: sid, message: final } })
-          emit({ event: "idle", data: { session_id: sid, replied: true } })
+          ;((byAccount[acct] ?? data()).messages[sid ?? "main"] ??= []).push(final)
+          emit({ event: "message", data: { account_id: acct, session_id: sid, message: final } })
+          emit({ event: "idle", data: { account_id: acct, session_id: sid, replied: true } })
         }, delay * 3 + step * (words.length + 1))
         return { sent: true, baseline: replySeq - 2 }
       }
       case "new_chat": {
         const s: Session = { session_id: `s-${++seq}`, title: params.title || "New chat", is_thread: true, pinned: false, archived: false, updated_at_ms: Date.now(), unread: 0 }
-        data.sessions.splice(1, 0, s)
-        data.messages[s.session_id!] = []
+        data().sessions.splice(1, 0, s)
+        data().messages[s.session_id!] = []
         return { chat: { session_id: s.session_id, title: s.title } }
       }
       case "session_op": {
-        const s = data.sessions.find((x) => x.session_id === params.session_id)
+        const s = data().sessions.find((x) => x.session_id === params.session_id)
         if (!s) throw { kind: "not_found", message: "session not found", status: 404 }
         if (params.op === "rename") s.title = params.title
         if (params.op === "pin") s.pinned = true
         if (params.op === "unpin") s.pinned = false
-        if (params.op === "delete" || params.op === "archive") data.sessions.splice(data.sessions.indexOf(s), 1)
+        if (params.op === "delete" || params.op === "archive") data().sessions.splice(data().sessions.indexOf(s), 1)
         return { ok: true }
       }
       case "feed":
@@ -152,7 +187,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       case "email_thread":
         return { messages: [{ id: "em1", from: "TAP <no-reply@flytap.example>", subject: "Your flight to Lisbon", date: "2026-11-07 18:20", text: "Check-in opens tomorrow." }] }
       case "files":
-        return { files: (data.messages[key()] ?? []).flatMap((m) => m.files.map((f) => ({ ...f, seq: m.seq, message_id: m.id }))) }
+        return { files: (data().messages[key()] ?? []).flatMap((m) => m.files.map((f) => ({ ...f, seq: m.seq, message_id: m.id }))) }
       case "dictation_start": {
         const recording_id = params.recording_id
         if (opts.dictationFails) {
@@ -179,11 +214,12 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { stopping: true }
       }
       case "approvals":
-        return { pending: approvals }
+        return { pending: approvals() }
       case "approval_decide": {
-        const i = approvals.findIndex((a) => a.id === params.id)
-        if (i >= 0) approvals.splice(i, 1)
-        emitApprovals()
+        const rows = approvals()
+        const i = rows.findIndex((a) => a.id === params.id)
+        if (i >= 0) rows.splice(i, 1)
+        emitApprovals(acct)
         return { ok: true }
       }
       case "voice_call_start":
@@ -202,7 +238,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "status":
-        return { vm_id: "vm-test", sessions: data.sessions.length, unread: { total: 2 }, identity: {} }
+        return { vm_id: "vm-test", sessions: data().sessions.length, unread: { total: 2 }, identity: {} }
       case "ping":
         return { pong: true }
       case "shutdown":
@@ -214,9 +250,10 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   return {
     sent,
     emitEvent: (event, data) => emit({ event, data }),
-    setApprovals(rows: any[]) {
-      approvals.splice(0, approvals.length, ...rows)
-      emitApprovals()
+    setApprovals(rows: any[], id = "personal") {
+      const list = approvalsByAccount[id] ?? (approvalsByAccount[id] = [])
+      list.splice(0, list.length, ...rows)
+      emitApprovals(id)
     },
     send(line) {
       const req = JSON.parse(line)

@@ -18,6 +18,27 @@ from .bridge import Backend, BadRequest, _str
 from .gateway import GatewayError
 
 MAIN = "demo-main"
+
+# The demo shows the multi-account UI with three fake accounts.
+DEMO_ACCOUNTS = [
+    {"id": "personal", "label": "Personal", "variant": "personal"},
+    {"id": "work", "label": "Work", "variant": "work"},
+    {"id": "research", "label": "Research", "variant": "research"},
+]
+VARIANTS = {
+    "personal": {"name": "Muse", "vm_id": "demo-vm", "mailbox": "muse@demo.example",
+                 "tagline": "Your personal agent"},
+    "work": {"name": "Muse Work", "vm_id": "demo-vm-work", "mailbox": "work@demo.example",
+             "tagline": "Your work agent",
+             "titles": ["Sprint board", "Client follow-ups", "Q4 launch plan",
+                        "Hiring loop", "Reading list"],
+             "unread": [0, 3, 1, 0, 0]},
+    "research": {"name": "Muse Research", "vm_id": "demo-vm-research",
+                 "mailbox": "research@demo.example", "tagline": "Your research agent",
+                 "titles": ["Paper notes", "Dataset hunt", "Experiment log",
+                            "Conference prep", "Reading list"],
+                 "unread": [2, 0, 0, 1, 0]},
+}
 MINUTE = 60 * 1000
 HOUR = 60 * MINUTE
 DAY = 24 * HOUR
@@ -202,9 +223,13 @@ def not_found():
 class World:
     """The fake account: sessions, chat events, feed, goals and so on."""
 
-    def __init__(self, clock=time.monotonic, speed=1.0, wall=time.time):
+    def __init__(self, clock=time.monotonic, speed=1.0, wall=time.time, variant="personal"):
         self.clock = clock
         self.speed = speed
+        self.variant = variant if variant in VARIANTS else "personal"
+        self.profile = VARIANTS[self.variant]
+        self.vm_id = self.profile["vm_id"]
+        self.approvals_decided = set()
         self.wall = wall
         self.rng = random.Random(7)
         self.seq = 4100
@@ -223,6 +248,12 @@ class World:
                                   "created_at_ms": end - 2 * DAY, "updated_at_ms": end,
                                   "unread_count": c["unread"], "snippet": "", "status": "active"})
             self.events[c["id"]] = self._script(c["id"], c["messages"], end - 40 * MINUTE, end)
+        titles = self.profile.get("titles")
+        if titles:
+            for session, title, unread in zip(self.sessions[1:], titles,
+                                              self.profile.get("unread", [])):
+                session["title"] = title
+                session["unread_count"] = unread
         self.feed = self._feed(now)
         self.paused_tasks = {"demo-task-4"}
         self.next_session = 1
@@ -363,15 +394,31 @@ class World:
         return fn(path_params or {}, body or {})
 
     def api_identity(self, pp, b):
-        return {"name": "Muse", "tagline": "Your personal agent", "vibe": "warm, curious, organized"}
+        return {"name": self.profile["name"], "tagline": self.profile["tagline"],
+                "vibe": "warm, curious, organized"}
 
     def api_sessions_list(self, pp, b):
         return {"sessions": copy.deepcopy(self.sessions)}
 
     def api_egress_approvals(self, pp, b):
-        return {"pending_approvals": [], "recent_approvals": []}
+        pending = []
+        if self.variant == "work" and "demo-approval-work" not in self.approvals_decided:
+            pending = [{
+                "approval_id": "demo-approval-work", "status": "pending",
+                "requested_at_ms": int(self.wall() * 1000),
+                "request_expires_at_ms": int(self.wall() * 1000) + 30 * MINUTE,
+                "message_revision": 1,
+                "display": {
+                    "permission_question": {"text": "Allow {assistant} to post to GitHub?"},
+                    "action_description": "Post the sprint summary to GitHub",
+                    "short_explanation": "Muse Work wants to post the sprint summary.",
+                },
+                "decision_options": ["allow_once", "deny"],
+            }]
+        return {"pending_approvals": pending, "recent_approvals": []}
 
     def api_egress_approval_decide(self, pp, b):
+        self.approvals_decided.add(pp.get("approval_id"))
         return {"ok": True}
 
     def api_chat_unread_count(self, pp, b):
@@ -590,7 +637,8 @@ class World:
         return {"runs": runs[:b.get("limit") or 10]}
 
     def api_email_mailbox_get(self, pp, b):
-        return {"address": "muse@demo.example", "display_name": "Muse", "enabled": True}
+        return {"address": self.profile["mailbox"],
+                "display_name": self.profile["name"], "enabled": True}
 
     EMAIL = [
         ("demo-thread-1", "Your Lisbon guesthouse shortlist", "Casa Chiado", "stay@casachiado.example",
@@ -632,10 +680,9 @@ class World:
 
 
 class DemoGateway:
-    vm_id = "demo-vm"
-
     def __init__(self, world):
         self.world = world
+        self.vm_id = world.vm_id
 
     def call_json(self, method, path_params=None, body=None, query=None, timeout=None):
         return self.world.call(method, path_params, body if body is not None else query)
@@ -671,7 +718,8 @@ class _DemoCall:
 class DemoBackend(Backend):
     demo = True
 
-    def __init__(self, emit, clock=time.monotonic, speed=None):
+    def __init__(self, emit, clock=time.monotonic, speed=None,
+                 account_id="personal", account_label="Personal", variant="personal"):
         if speed is None:
             try:
                 speed = float(os.environ.get("MUSE_CLI_DEMO_SPEED") or 1)
@@ -683,13 +731,15 @@ class DemoBackend(Backend):
         self.idle_poll = 2 / speed
         self.quiet = 3 / speed
         self.wait = 60 / speed
-        self.world = World(clock, speed)
+        self.world = World(clock, speed, variant=variant)
         self._state = {"session_id": None, "title": "main chat"}
         self._dictation_id = None
         # About as long as a real sign-in takes, so the demo starts like the real app.
         self.connect_delay = 1.2 / speed
         super().__init__(emit, clock=clock, connect=self._connect,
-                         cfg={"node_id": "demo-node", "cookies_file": ""})
+                         cfg={"node_id": f"demo-node-{account_id}", "cookies_file": "",
+                              "account_id": account_id, "account_label": account_label},
+                         account_id=account_id, account_label=account_label)
 
     def _connect(self, cfg):
         time.sleep(self.connect_delay)

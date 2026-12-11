@@ -25,6 +25,9 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   Chromium browsers on macOS (`auth export`), no network.
 - `src/muse_cli/gateway.py`: `Gateway` client (tokens, Noise transport,
   request/subscribe/download), `AuthError`, `GatewayError`, `load_cookies`.
+- `src/muse_cli/accounts.py`: the account registry (`accounts.json`); the legacy
+  root files are the `default` account, added accounts live under
+  `accounts/<id>/` with their own cookies/tokens/config/chat state.
 - `src/muse_cli/chat.py`: the plain interactive REPL (`muse-cli chat`, and
   bare `muse-cli` when the full-screen app can't run).
 - `src/muse_cli/tui.py`: launcher for the full-screen app (`muse-cli tui`,
@@ -37,8 +40,10 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   protocol.
 - `src/muse_cli/bridge.py`: the TUI's backend process: one JSON-lines request
   per method (`METHODS`), emitting `chat`, `approvals`, `dictation` and
-  `voice_call` events. It also polls approvals and owns the dictation and
-  call sessions.
+  `voice_call` events, each tagged with `account_id`. A supervisor runs one
+  account runtime (own worker thread + Gateway) per registered account, so
+  accounts stay connected and monitored in parallel; dictation and calls are
+  global singletons. It also polls approvals per account.
 - `src/muse_cli/audio.py`: recorder command lines (`arecord`, or `ffmpeg`
   with ALSA/AVFoundation), starting and terminating one. Shared by dictation
   and the Linux call path, so keep one implementation.
@@ -96,13 +101,16 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   `auth error`. Use unit tests and `--help` for checks that must not touch the
   user's account.
 - State lives in `~/.config/muse-cli/` (`config.json`, `cookies.txt`, `tokens.json`,
-  `chat.json`, `chat_history`, `update.json`).
+  `chat.json`, `chat_history`, `update.json`, plus `accounts.json` and
+  `accounts/<id>/` for added accounts; the root files are the `default`
+  account and must keep working for single-account installs).
 - Environment variables: `MUSE_VM_ID` (skip VM discovery), `MUSE_NODE_ID`
   (fixed device id), `MUSE_NO_UPDATE_CHECK=1` (silence the update notice),
   `MUSE_CLI_SKILLS` (skills root used by `update`, same as `install.sh`),
   `MUSE_CLI_UI=plain` (bare `muse-cli` opens the plain chat),
   `MUSE_CLI_TUI_DIR` (run the app from this directory instead of the cache),
-  `MUSE_CLI_DEMO=1` (same as `tui --demo`). The installers also read
+  `MUSE_CLI_DEMO=1` (same as `tui --demo`), `MUSE_CLI_ACCOUNT=<id>`
+  (account for CLI commands and the app's initial focus; `--account` wins). The installers also read
   `MUSE_CLI_NO_LAUNCH=1` (do not open the app) and `MUSE_CLI_NO_BUN=1`
   (skip Bun).
 

@@ -101,12 +101,25 @@ def _firefox_expires(expiry):
     return int(expiry / 1000 if expiry > 1e11 else expiry or 0)
 
 
-def read_firefox_cookies():
-    """(jar, source) from the Firefox profile with the newest muse.ai login."""
+def _firefox_paths(profile=None):
     paths = sorted(p for root in firefox_roots()
                    for p in glob.glob(os.path.join(glob.escape(root), "*", "cookies.sqlite")))
+    if profile:
+        paths = [p for p in paths
+                 if os.path.basename(os.path.dirname(p)) == profile]
+    return paths
+
+
+def read_firefox_cookies(profile=None):
+    """(jar, source) from the Firefox profile with the newest muse.ai login.
+
+    With `profile`, only that profile folder is read: the way to export a
+    second account instead of whichever login happens to be newest.
+    """
+    paths = _firefox_paths(profile)
     if not paths:
-        raise BrowserCookieError("no Firefox profile found")
+        raise BrowserCookieError(
+            f"no Firefox profile named '{profile}'" if profile else "no Firefox profile found")
     now = time.time()
     best, errors = None, []
     for path in paths:
@@ -126,7 +139,9 @@ def read_firefox_cookies():
         return best[1], f"firefox ({os.path.basename(os.path.dirname(best[2]))})"
     if errors:
         raise BrowserCookieError("; ".join(errors))
-    raise BrowserCookieError("no muse.ai login (hatch_sess) in Firefox")
+    raise BrowserCookieError(
+        f"no muse.ai login (hatch_sess) in Firefox profile '{profile}'" if profile
+        else "no muse.ai login (hatch_sess) in Firefox")
 
 
 def _muse_rows(path, sql=CHROMIUM_SQL):
@@ -205,7 +220,7 @@ def _expires(chrome_us):
     return int(chrome_us / 1e6 - 11644473600) if chrome_us else 0
 
 
-def read_cookies(browser="auto", key_for=_safe_storage_key, decrypt=_aes_cbc_decrypt):
+def read_cookies(browser="auto", profile=None, key_for=_safe_storage_key, decrypt=_aes_cbc_decrypt):
     """Return (jar, source) with the muse.ai cookies of the profile that is logged in.
 
     jar entries match what `auth export` writes: name, value, domain, path,
@@ -215,14 +230,14 @@ def read_cookies(browser="auto", key_for=_safe_storage_key, decrypt=_aes_cbc_dec
     Firefox. Raises BrowserCookieError with a reason otherwise.
     """
     if browser == "firefox" or (browser == "auto" and not supported()):
-        return read_firefox_cookies()
+        return read_firefox_cookies(profile)
     if not supported():
         raise BrowserCookieError("reading Chromium browsers directly is macOS-only; "
                                  "use --browser firefox or agent-browser")
     try:
-        return _read_chromium(browser, key_for, decrypt)
+        return _read_chromium(browser, key_for, decrypt, profile)
     except BrowserCookieError as e:
-        if browser != "auto":
+        if browser != "auto" or profile:
             raise
         try:
             return read_firefox_cookies()
@@ -230,12 +245,16 @@ def read_cookies(browser="auto", key_for=_safe_storage_key, decrypt=_aes_cbc_dec
             raise BrowserCookieError(f"{e}; {ff}") from None
 
 
-def _read_chromium(browser, key_for, decrypt):
+def _read_chromium(browser, key_for, decrypt, profile=None):
     names = None if browser == "auto" else [browser]
     stores = cookie_stores(names)
+    if profile:
+        stores = [s for s in stores if s[1] == profile]
     if not stores:
-        raise BrowserCookieError("no Chromium-based browser profile found"
-                                 if names is None else f"no {browser} profile found")
+        raise BrowserCookieError(
+            f"no browser profile named '{profile}'" if profile else
+            "no Chromium-based browser profile found"
+            if names is None else f"no {browser} profile found")
     logged_in, errors = [], []
     now = time.time()
     for name, profile, path in stores:
@@ -272,3 +291,39 @@ def _read_chromium(browser, key_for, decrypt):
         raise BrowserCookieError("; ".join(errors))
     raise BrowserCookieError("no muse.ai login (hatch_sess) in " +
                              ", ".join(sorted({f"{n} {p}" for n, p, _ in stores})))
+
+
+def login_profiles():
+    """Browser profiles holding a muse.ai login, without decrypting anything.
+
+    Rows: {"browser", "profile", "expires"} where expires is the hatch_sess
+    expiry (0 = session cookie). This is how a user finds the --profile
+    value that holds their second account.
+    """
+    now = time.time()
+    rows = []
+    for path in _firefox_paths():
+        try:
+            jar = _muse_rows(path, FIREFOX_SQL)
+        except BrowserCookieError:
+            continue
+        sess = [_firefox_expires(e) for _h, name, _p, _s, e, value in jar
+                if name == "hatch_sess" and value]
+        sess = [e for e in sess if not e or e > now]
+        if sess:
+            rows.append({"browser": "firefox",
+                         "profile": os.path.basename(os.path.dirname(path)),
+                         "expires": max(sess)})
+    if supported():
+        for name, profile, path in cookie_stores():
+            try:
+                jar = _muse_rows(path)
+            except BrowserCookieError:
+                continue
+            sess = [_expires(r[4]) for r in jar
+                    if r[1] == "hatch_sess" and (r[5] or r[6])]
+            sess = [e for e in sess if not e or e > now]
+            if sess:
+                rows.append({"browser": name, "profile": profile,
+                             "expires": max(sess)})
+    return sorted(rows, key=lambda r: (r["browser"], r["profile"]))

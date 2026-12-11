@@ -247,6 +247,12 @@ muse-cli                                          # full-screen app on a termina
 muse-cli tui                                      # the full-screen app (`--demo`: made-up data, no account)
 muse-cli chat                                     # plain line-by-line chat
 muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
+muse-cli accounts list                            # every muse.ai account and its sign-in status
+muse-cli accounts add work --profile <profile>    # add an account from a browser profile (`auth profiles` lists them)
+muse-cli --account work status                    # any command, on one account (or MUSE_CLI_ACCOUNT=work)
+muse-cli status --all                             # status of every account, in parallel
+muse-cli accounts check                           # probe every account's sign-in
+muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
 muse-cli history --thread <session-id> --limit 5  # one side chat
@@ -315,6 +321,19 @@ On a terminal, `muse-cli` opens a full-screen app built on
 The first run copies the app to `~/.cache/muse-cli/tui` and installs its
 dependencies, which takes a few seconds once per release.
 
+- Several muse.ai accounts can be signed in at once. The chat list shows an
+  **Accounts** section with a status dot, unread and approval badges, and a
+  thinking indicator per account; click one, press `Ctrl+1` to `Ctrl+9`, use
+  `/account <name>`, or pick **Switch to …** in `Ctrl+K`. Every account stays
+  connected in the background, so you can send to one, switch, send to
+  another, and watch both replies land. Background replies and approvals
+  badge and toast without stealing focus, approvals from all accounts collect
+  in one picker labelled by account, and one account's expired login never
+  blocks the others. Add accounts with **+ Add** in the list, or
+  `muse-cli accounts add <label> --profile <browser-profile>`; each account
+  keeps its own login, token cache, chats and last-open chat under
+  `~/.config/muse-cli/accounts/<id>/` (the original login stays as the
+  `default` account in the config root).
 - Replies stream in as they arrive, with Markdown, code blocks and attachments.
   Click Download in a reply, or press Enter on a file in the Files tab, to
   save it to `~/Downloads/muse`.
@@ -368,7 +387,7 @@ dependencies, which takes a few seconds once per release.
   macOS records silence, and the app says so. Linux uses `arecord`
   (alsa-utils) when it is there, and PortAudio otherwise.
 
-`muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
+`muse-cli tui --demo` runs it on made-up data (three demo accounts) and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
 Without Bun, or when stdin or stdout is not a terminal, `muse-cli` opens the
 plain chat. Problems are logged to `~/.config/muse-cli/tui.log`.
@@ -441,6 +460,7 @@ src/muse_cli/
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
   dictation.py       microphone capture and the Voyager ASR WebSocket
+  accounts.py        account registry: several muse.ai logins side by side
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)

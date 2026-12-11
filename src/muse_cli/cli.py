@@ -19,7 +19,7 @@ import tempfile
 import time
 import urllib.parse
 
-from . import __version__, browsers
+from . import __version__, accounts as account_store, browsers
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
                       fetch_access_token, fetch_hatch_token, fetch_session_info, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
@@ -29,48 +29,79 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 COOKIES_FILE = os.path.join(CONFIG_DIR, "cookies.txt")
 TOKENS_FILE = os.path.join(CONFIG_DIR, "tokens.json")
 TOKEN_TTL = 15 * 60  # seconds a cached gateway token is tried before refetching
+SELECTED_ACCOUNT = None  # --account / MUSE_CLI_ACCOUNT, set by main()
 
 
-def load_config():
+def set_selected_account(account_id):
+    global SELECTED_ACCOUNT
+    SELECTED_ACCOUNT = account_id or None
+    if account_id:
+        # The bridge subprocess inherits this, so the TUI opens focused
+        # on the same account while still monitoring every account.
+        os.environ["MUSE_CLI_ACCOUNT"] = account_id
+
+
+def selected_account_id():
+    return SELECTED_ACCOUNT or os.environ.get("MUSE_CLI_ACCOUNT") or None
+
+
+def load_config(account=None):
+    """Config for one account (default: --account, env, then active account).
+
+    The returned dict carries the account's own paths, so every command
+    that goes through load_config/connect is account-scoped for free.
+    """
     import secrets
+    requested = account or selected_account_id()
+    acct, _registry = account_store.get_account(CONFIG_DIR, requested)
+    paths = account_store.account_paths(CONFIG_DIR, acct)
     cfg = {}
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE) as fh:
+    if os.path.exists(paths["config_file"]):
+        with open(paths["config_file"]) as fh:
             cfg = json.load(fh)
     changed = False
-    cfg.setdefault("cookies_file", COOKIES_FILE)
-    if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID"):
+    cfg.setdefault("cookies_file", paths["cookies_file"])
+    # MUSE_VM_ID pins one VM; applying it to every account would cross wires.
+    if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID") \
+            and (requested == acct["id"] or acct["id"] == "default"):
         cfg["vm_id"] = os.environ["MUSE_VM_ID"]
     if "node_id" not in cfg:
-        if os.environ.get("MUSE_NODE_ID"):
+        if os.environ.get("MUSE_NODE_ID") and acct["id"] == "default":
             cfg["node_id"] = os.environ["MUSE_NODE_ID"]
         else:
             cfg["node_id"] = secrets.token_hex(8)
             changed = True
     if changed:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w") as fh:
+        os.makedirs(paths["account_dir"], exist_ok=True)
+        with open(paths["config_file"], "w") as fh:
             json.dump(cfg, fh, indent=2)
+    cfg.update(paths)
+    cfg.update({"account_id": acct["id"], "account_label": acct["label"],
+                "config_dir": CONFIG_DIR})
     return cfg
-
 
 def connect(cfg):
     if not os.path.exists(cfg["cookies_file"]):
         raise AuthError(
-            f"no cookies at {cfg['cookies_file']}. Run `muse-cli auth export` "
-            "after logging in at https://muse.ai/ in your browser, "
+            f"no cookies at {cfg['cookies_file']}. Run "
+            f"`muse-cli accounts login {cfg.get('account_id', 'default')}` "
+            "(or `muse-cli auth export`) after logging in at "
+            "https://muse.ai/ in your browser, "
             "and follow the setup steps it prints.")
     cookies = load_cookies(cfg["cookies_file"])
     if not cookies.strip():
-        raise AuthError(f"cookies file {cfg['cookies_file']} is empty; run `muse-cli auth export`")
+        raise AuthError(f"cookies file {cfg['cookies_file']} is empty; run "
+                        f"`muse-cli accounts login {cfg.get('account_id', 'default')}`")
     # Three HTTPS round trips (session, auth/check, hatch/token) are most of a
     # connect, about 2.3 s of 2.8 s, and their answers outlive one command.
     # A stale cached token is refused fast (403 on the WebSocket upgrade).
     # A timeout or a server outage won't be fixed by fetching fresh tokens.
-    cached = _cached_tokens(cookies)
+    cached = _cached_tokens(cookies, cfg.get("tokens_file"))
     if cached and cfg.get("vm_id") in (None, cached["vm_id"]):
         try:
-            return Gateway(cookies, **cached)
+            gw = Gateway(cookies, **cached)
+            _note_account(cfg, "signed_in", gw.vm_id)
+            return gw
         except TimeoutError:
             raise
         except GatewayError as e:
@@ -78,23 +109,35 @@ def connect(cfg):
                 raise
         except Exception:
             pass
-        _drop_tokens()
-    vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
-    access_token = fetch_access_token(cookies)
-    hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
+        _drop_tokens(cfg.get("tokens_file"))
+    try:
+        vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
+        access_token = fetch_access_token(cookies)
+        hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
+    except AuthError:
+        _note_account(cfg, "signed_out")
+        raise
     gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
-    _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token})
+    _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token},
+                 cfg.get("tokens_file"))
+    _note_account(cfg, "signed_in", vm_id)
     return gw
+
+
+def _note_account(cfg, status, vm_id=None):
+    if cfg.get("account_id"):
+        account_store.touch(cfg.get("config_dir") or CONFIG_DIR, cfg["account_id"],
+                            status=status, vm_id=vm_id)
 
 
 def _token_key(cookies):
     return hashlib.sha256(cookies.encode()).hexdigest()
 
 
-def _cached_tokens(cookies):
+def _cached_tokens(cookies, path=None):
     """Tokens from an earlier run with the same cookies, if young enough."""
     try:
-        with open(TOKENS_FILE) as fh:
+        with open(path or TOKENS_FILE) as fh:
             d = json.load(fh)
         if d["key"] == _token_key(cookies) and 0 <= time.time() - d["at"] < TOKEN_TTL:
             return {k: str(d[k]) for k in ("vm_id", "access_token", "hatch_token")}
@@ -103,11 +146,12 @@ def _cached_tokens(cookies):
     return None
 
 
-def _save_tokens(cookies, tokens):
+def _save_tokens(cookies, tokens, path=None):
     # Same protection as cookies.txt: the tokens are a short-lived login.
+    path = path or TOKENS_FILE
     try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        tmp = TOKENS_FILE + ".tmp"
+        os.makedirs(os.path.dirname(path) or CONFIG_DIR, exist_ok=True)
+        tmp = path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         # The mode above only applies when the tmp file is created. A tmp
         # file left behind by a crashed run keeps its old mode, so enforce
@@ -118,14 +162,14 @@ def _save_tokens(cookies, tokens):
             pass
         with os.fdopen(fd, "w") as fh:
             json.dump(dict(tokens, key=_token_key(cookies), at=time.time()), fh)
-        os.replace(tmp, TOKENS_FILE)
+        os.replace(tmp, path)
     except OSError:
         pass
 
 
-def _drop_tokens():
+def _drop_tokens(path=None):
     try:
-        os.remove(TOKENS_FILE)
+        os.remove(path or TOKENS_FILE)
     except OSError:
         pass
 
@@ -205,18 +249,19 @@ def _export_error_kind(err):
     return "other"
 
 
-def _print_hand_copy():
+def _print_hand_copy(cookies_file=None):
+    cookies_file = cookies_file or COOKIES_FILE
     print("Copy the login by hand instead:", file=sys.stderr)
     print("  1. In Chrome, open https://muse.ai/ and log in.", file=sys.stderr)
     print("  2. DevTools (F12) → Application → Cookies → https://muse.ai", file=sys.stderr)
-    print("  3. Write one line to ~/.config/muse-cli/cookies.txt", file=sys.stderr)
+    print(f"  3. Write one line to {cookies_file}", file=sys.stderr)
     print("       hatch_sess=VALUE; other_name=other_value", file=sys.stderr)
     print("     hatch_sess is required. Separate cookies with '; '.", file=sys.stderr)
-    print("  4. chmod 600 ~/.config/muse-cli/cookies.txt", file=sys.stderr)
+    print(f"  4. chmod 600 {cookies_file}", file=sys.stderr)
     print("  5. muse-cli status", file=sys.stderr)
 
 
-def _print_chrome_debug_steps():
+def _print_chrome_debug_steps(cookies_file=None):
     print("Turn on remote debugging so muse-cli can read the muse.ai cookies.", file=sys.stderr)
     print("Do this in the Chrome window where you already use muse.ai:", file=sys.stderr)
     print(file=sys.stderr)
@@ -232,12 +277,12 @@ def _print_chrome_debug_steps():
     print("--remote-debugging-port is another profile and has no muse.ai login.", file=sys.stderr)
     print(file=sys.stderr)
     print("Success looks like:", file=sys.stderr)
-    print(f"  saved N muse.ai cookies to {COOKIES_FILE}", file=sys.stderr)
+    print(f"  saved N muse.ai cookies to {cookies_file or COOKIES_FILE}", file=sys.stderr)
     print(file=sys.stderr)
-    _print_hand_copy()
+    _print_hand_copy(cookies_file)
 
 
-def _print_need_agent_browser():
+def _print_need_agent_browser(cookies_file=None):
     print("agent-browser is not installed, so muse-cli cannot read Chrome's cookies.", file=sys.stderr)
     print(file=sys.stderr)
     print("  1. Install Node.js LTS if `node --version` fails: https://nodejs.org", file=sys.stderr)
@@ -246,10 +291,10 @@ def _print_need_agent_browser():
     print("       agent-browser --version", file=sys.stderr)
     print("  3. Run `muse-cli auth export` again and follow the Chrome steps it prints.", file=sys.stderr)
     print(file=sys.stderr)
-    _print_hand_copy()
+    _print_hand_copy(cookies_file)
 
 
-def _print_export_failure(err):
+def _print_export_failure(err, cookies_file=None):
     kind = _export_error_kind(err)
     print("cookie export failed.", file=sys.stderr)
     if kind == "daemon":
@@ -257,10 +302,10 @@ def _print_export_failure(err):
         print("  agent-browser close", file=sys.stderr)
         print("  muse-cli auth export", file=sys.stderr)
         print(file=sys.stderr)
-        _print_chrome_debug_steps()
+        _print_chrome_debug_steps(cookies_file)
         return
     if kind == "debug":
-        _print_chrome_debug_steps()
+        _print_chrome_debug_steps(cookies_file)
         return
     if kind == "tab":
         print("Chrome is connected, but no muse.ai tab is open.", file=sys.stderr)
@@ -272,7 +317,7 @@ def _print_export_failure(err):
         print("Remote debugging is already on. The cookie read did not come back.", file=sys.stderr)
         print("Run `muse-cli auth export` again. If Chrome asks, click Allow.", file=sys.stderr)
         print(file=sys.stderr)
-        _print_hand_copy()
+        _print_hand_copy(cookies_file)
         return
     print(err, file=sys.stderr)
     print(file=sys.stderr)
@@ -280,7 +325,7 @@ def _print_export_failure(err):
     print("  - chrome://inspect/#remote-debugging has remote debugging on", file=sys.stderr)
     print("  - https://muse.ai/ is open in that same Chrome and you are logged in", file=sys.stderr)
     print(file=sys.stderr)
-    _print_hand_copy()
+    _print_hand_copy(cookies_file)
 
 
 def _browser_cookies():
@@ -327,7 +372,7 @@ def _browser_cookies():
     return None, last_err
 
 
-def _print_need_browser_login(err):
+def _print_need_browser_login(err, cookies_file=None):
     print(f"Could not read a muse.ai login from your browser: {err}", file=sys.stderr)
     print(file=sys.stderr)
     if browsers.supported():
@@ -339,33 +384,46 @@ def _print_need_browser_login(err):
               file=sys.stderr)
         print("Firefox can stay open, and nothing else needs installing.", file=sys.stderr)
     print(file=sys.stderr)
-    _print_hand_copy()
+    _print_hand_copy(cookies_file)
+
+
+def _str_arg(args, name):
+    value = getattr(args, name, None)
+    return value if isinstance(value, str) and value else None
 
 
 def cmd_auth_export(args):
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    choice = getattr(args, "browser", None) or "auto"
+    target = _str_arg(args, "account_target") or _str_arg(args, "account") \
+        or selected_account_id()
+    acct, registry = account_store.get_account(CONFIG_DIR, target)
+    cookies_file = account_store.account_paths(CONFIG_DIR, acct)["cookies_file"]
+    # Tests and legacy installs may point COOKIES_FILE elsewhere for default.
+    if acct["id"] == "default" and COOKIES_FILE != os.path.join(CONFIG_DIR, "cookies.txt"):
+        cookies_file = COOKIES_FILE
+    choice = _str_arg(args, "browser") or "auto"
+    profile = _str_arg(args, "profile")
     jar, source = None, "Chrome"
     if choice != "agent-browser":
         print("Reading muse.ai cookies from your browser...", file=sys.stderr)
         try:
-            jar, source = browsers.read_cookies(choice)
+            jar, source = browsers.read_cookies(choice, profile=profile)
         except browsers.BrowserCookieError as e:
             if choice != "auto":
                 print(f"cookie export failed: {e}", file=sys.stderr)
                 sys.exit(1)
             if shutil.which("agent-browser") is None:
-                _print_need_browser_login(e)
+                _print_need_browser_login(e, cookies_file)
                 sys.exit(1)
             print(f"({e}; trying agent-browser)", file=sys.stderr)
     if jar is None:
         if shutil.which("agent-browser") is None:
-            _print_need_agent_browser()
+            _print_need_agent_browser(cookies_file)
             sys.exit(1)
         print("Reading muse.ai cookies from Chrome...", file=sys.stderr)
         jar, err = _browser_cookies()
         if jar is None:
-            _print_export_failure(err)
+            _print_export_failure(err, cookies_file)
             sys.exit(1)
     # Never clobber a working login with an empty or logged-out jar.
     now = time.time()
@@ -377,34 +435,190 @@ def cmd_auth_export(args):
         print("That cookie is set only after you log in at https://muse.ai/.", file=sys.stderr)
         print("Log in, leave the muse.ai tab open, and run `muse-cli auth export` again.",
               file=sys.stderr)
-        print(f"Left {COOKIES_FILE} unchanged.", file=sys.stderr)
+        print(f"Left {cookies_file} unchanged.", file=sys.stderr)
         sys.exit(1)
-    lines = ["# Netscape HTTP Cookie File"]
-    for c in jar:
-        dom = c["domain"]
-        lines.append("\t".join([
-            dom, "TRUE" if dom.startswith(".") else "FALSE", c.get("path", "/"),
-            "TRUE" if c.get("secure") else "FALSE",
-            str(int(c.get("expires", 0) or 0)), c["name"], c["value"],
-        ]))
-    if os.path.exists(COOKIES_FILE):
-        os.replace(COOKIES_FILE, COOKIES_FILE + ".bak")
-    # Create the file at 0600 so the cookies are never readable by others,
-    # not even between the write and a later chmod.
-    fd = os.open(COOKIES_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-    print(f"saved {len(jar)} muse.ai cookies to {COOKIES_FILE}"
-          + (f" (from {source})" if source != "Chrome" else ""))
+    account_store.write_cookie_jar(cookies_file, jar)
+    _drop_tokens(account_store.account_paths(CONFIG_DIR, acct)["tokens_file"])
+    print(f"saved {len(jar)} muse.ai cookies to {cookies_file}"
+          + (f" (from {source})" if source != "Chrome" else "")
+          + f" for account '{acct['id']}'")
+    # With several accounts, prove this login is not one we already have:
+    # exporting the newest browser profile into the wrong account is the
+    # classic multi-account footgun. Single-account installs skip the probe.
+    if len(registry["accounts"]) > 1 or getattr(args, "verify", False) is True:
+        _verify_exported_login(acct, cookies_file)
+
+def _probe_vm_id(cookies_file):
+    try:
+        return fetch_session_info(load_cookies(cookies_file)).get("vm_id")
+    except Exception:
+        return None
 
 
-def cmd_status(_args):
-    gw = connect(load_config())
+def _verify_exported_login(acct, cookies_file):
+    vm_id = _probe_vm_id(cookies_file)
+    if not vm_id:
+        print("could not verify the login against muse.ai yet; "
+              f"run `muse-cli accounts check {acct['id']}`", file=sys.stderr)
+        account_store.update_account(CONFIG_DIR, acct["id"], status="unknown")
+        return
+    accounts, _active = account_store.list_accounts(CONFIG_DIR)
+    for other in accounts:
+        if other["id"] == acct["id"]:
+            continue
+        other_vm = other.get("vm_id")
+        if not other_vm:
+            other_file = account_store.account_paths(CONFIG_DIR, other)["cookies_file"]
+            if os.path.isfile(other_file):
+                other_vm = _probe_vm_id(other_file)
+                if other_vm:
+                    account_store.touch(CONFIG_DIR, other["id"], status="signed_in",
+                                        vm_id=other_vm)
+        if other_vm and other_vm == vm_id:
+            account_store.restore_cookie_jar(cookies_file)
+            print(f"that browser login is already account '{other['id']}' "
+                  f"({other['label']}); left account '{acct['id']}' unchanged. "
+                  "Log in to the other muse.ai account in another browser "
+                  "profile, then export with --profile (see `muse-cli auth profiles`).",
+                  file=sys.stderr)
+            sys.exit(1)
+    account_store.touch(CONFIG_DIR, acct["id"], status="signed_in", vm_id=vm_id)
+    print(f"verified account '{acct['id']}' (vm {vm_id})", file=sys.stderr)
+
+
+def cmd_auth_profiles(_args):
+    out(browsers.login_profiles())
+
+
+def _account_row(acct, active_id):
+    return account_store.public_account(CONFIG_DIR, acct, active_id)
+
+
+def cmd_accounts_list(_args):
+    accounts, active = account_store.list_accounts(CONFIG_DIR)
+    out([_account_row(a, active) for a in accounts])
+
+
+def cmd_accounts_add(args):
+    acct = account_store.add_account(CONFIG_DIR, args.label)
+    print(f"added account '{acct['id']}' ({acct['label']})", file=sys.stderr)
+    if getattr(args, "no_login", False):
+        out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
+        return
+    export_args = argparse.Namespace(browser=getattr(args, "browser", "auto"),
+                                     profile=getattr(args, "profile", None),
+                                     account_target=acct["id"], verify=True)
+    try:
+        cmd_auth_export(export_args)
+    except SystemExit:
+        print(f"account '{acct['id']}' exists but has no login yet; log in at "
+              "muse.ai in a browser profile, then run "
+              f"`muse-cli accounts login {acct['id']}`", file=sys.stderr)
+        raise
+    acct, _ = account_store.get_account(CONFIG_DIR, acct["id"])
+    out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
+
+
+def cmd_accounts_login(args):
+    acct, _ = account_store.get_account(CONFIG_DIR, args.id)
+    cmd_auth_export(argparse.Namespace(
+        browser=getattr(args, "browser", "auto"),
+        profile=getattr(args, "profile", None),
+        account_target=acct["id"], verify=True))
+
+
+def _check_account(acct):
+    row = {"id": acct["id"], "label": acct["label"], "status": "unknown",
+           "vm_id": acct.get("vm_id"), "identity": None, "error": None}
+    try:
+        gw = connect(load_config(acct["id"]))
+        try:
+            row["identity"] = gw.call_json("identity")
+            row["vm_id"] = gw.vm_id
+            row["status"] = "signed_in"
+            name = row["identity"].get("name") if isinstance(row["identity"], dict) else None
+            account_store.touch(CONFIG_DIR, acct["id"], status="signed_in",
+                                vm_id=gw.vm_id, identity_name=name)
+        finally:
+            gw.close()
+    except AuthError as e:
+        row["status"] = "signed_out"
+        row["error"] = str(e)
+        account_store.touch(CONFIG_DIR, acct["id"], status="signed_out")
+    except Exception as e:
+        row["error"] = f"{type(e).__name__}: {e}"
+    return row
+
+
+def cmd_accounts_check(args):
+    accounts, _active = account_store.list_accounts(CONFIG_DIR)
+    if getattr(args, "id", None):
+        accounts = [account_store.get_account(CONFIG_DIR, args.id)[0]]
+    if len(accounts) == 1:
+        rows = [_check_account(accounts[0])]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            rows = list(pool.map(_check_account, accounts))
+    out(rows)
+    if any(r["status"] != "signed_in" for r in rows):
+        sys.exit(1)
+
+
+def cmd_accounts_use(args):
+    acct = account_store.set_active(CONFIG_DIR, args.id)
+    set_selected_account(acct["id"])
+    out(_account_row(acct, acct["id"]))
+
+
+def cmd_accounts_rename(args):
+    acct = account_store.rename_account(CONFIG_DIR, args.id, args.label)
+    out(_account_row(acct, account_store.list_accounts(CONFIG_DIR)[1]))
+
+
+def cmd_accounts_remove(args):
+    acct = account_store.remove_account(CONFIG_DIR, args.id,
+                                        purge=getattr(args, "purge", False))
+    out({"removed": acct["id"], "purged": bool(getattr(args, "purge", False))})
+
+
+def cmd_accounts_import_connector(args):
+    rows = account_store.import_connector(
+        CONFIG_DIR, getattr(args, "from_dir", None) or "~/.muse-bridge",
+        overwrite=getattr(args, "overwrite", False))
+    out(rows)
+
+
+def cmd_status(args):
+    if getattr(args, "all", False):
+        accounts, _active = account_store.list_accounts(CONFIG_DIR)
+
+        def one(acct):
+            row = _check_account(acct)
+            if row["status"] == "signed_in":
+                try:
+                    gw = connect(load_config(acct["id"]))
+                    try:
+                        row["sessions"] = len(gw.call_json("sessions.list").get("sessions", []))
+                        row["unread"] = gw.call_json("chat.unread_count")
+                    finally:
+                        gw.close()
+                except Exception as e:
+                    row["error"] = f"{type(e).__name__}: {e}"
+            return row
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            out(list(pool.map(one, accounts)))
+        return
+    cfg = load_config()
+    gw = connect(cfg)
     try:
         sess = gw.call_json("sessions.list")
         unread = gw.call_json("chat.unread_count")
         ident = gw.call_json("identity")
-        out({"vm_id": gw.vm_id, "sessions": len(sess.get("sessions", [])),
+        out({"account_id": cfg["account_id"], "account_label": cfg["account_label"],
+             "vm_id": gw.vm_id, "sessions": len(sess.get("sessions", [])),
              "unread": unread, "identity": ident})
     finally:
         gw.close()
@@ -1666,9 +1880,29 @@ def _chat(args):
     cmd_chat(args)
 
 
+def validate_selected_account(demo=False):
+    """Fail fast on a typo'd --account / MUSE_CLI_ACCOUNT before launching.
+
+    The bridge supervisor would otherwise silently focus the registry's
+    active account, so the app would open on a different Muse than asked.
+    """
+    wanted = selected_account_id()
+    if not wanted:
+        return
+    if demo:
+        from .demo import DEMO_ACCOUNTS
+        known = [a["id"] for a in DEMO_ACCOUNTS]
+        if wanted not in known:
+            raise account_store.AccountError(
+                f"unknown demo account '{wanted}' (known: {', '.join(known)})")
+        return
+    account_store.get_account(CONFIG_DIR, wanted)  # raises AccountError
+
+
 def cmd_tui(args):
     from . import tui
     demo = getattr(args, "demo", False) or os.environ.get("MUSE_CLI_DEMO") == "1"
+    validate_selected_account(demo=demo)
     code = tui.launch(args, demo=demo, bun=getattr(args, "bun", None),
                       ask=getattr(args, "ask", True))
     if code:
@@ -1678,6 +1912,10 @@ def cmd_tui(args):
 def build_parser():
     ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    ap.add_argument("--account", dest="muse_account", default=None, metavar="ID",
+                    help="muse.ai account to use (see `accounts list`); "
+                         "default: $MUSE_CLI_ACCOUNT or the active account. "
+                         "The full-screen app still monitors every account")
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("auth", help="auth helpers"); a = p.add_subparsers(dest="op", required=True)
@@ -1724,7 +1962,46 @@ def build_parser():
                    choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"],
                    help="where to read the login (default: auto = Chromium browsers "
                         "on macOS, then Firefox, then agent-browser)")
+    p.add_argument("--profile", default=None,
+                   help="browser profile folder to read (see `auth profiles`); "
+                        "use this to export a second account")
+    p.add_argument("--account", dest="account_target", default=None, metavar="ID",
+                   help="account to save the login into (default: active account)")
     p.set_defaults(fn=cmd_auth_export)
+    a.add_parser("profiles", help="list browser profiles holding a muse.ai login"
+                 ).set_defaults(fn=cmd_auth_profiles)
+
+    p = sub.add_parser("accounts", help="manage several muse.ai accounts")
+    a = p.add_subparsers(dest="op", required=True)
+    a.add_parser("list", help="list accounts and their sign-in status").set_defaults(fn=cmd_accounts_list)
+    p = a.add_parser("add", help="add an account and save its browser login")
+    p.add_argument("label", help="name for the account, e.g. work")
+    p.add_argument("--browser", default="auto",
+                   choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"])
+    p.add_argument("--profile", default=None, help="browser profile folder (see `auth profiles`)")
+    p.add_argument("--no-login", action="store_true", help="only register the account")
+    p.set_defaults(fn=cmd_accounts_add)
+    p = a.add_parser("login", help="save a fresh browser login for an account")
+    p.add_argument("id"); p.add_argument("--browser", default="auto",
+                   choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"])
+    p.add_argument("--profile", default=None, help="browser profile folder (see `auth profiles`)")
+    p.set_defaults(fn=cmd_accounts_login)
+    p = a.add_parser("check", help="probe sign-in status (all accounts, or one)")
+    p.add_argument("id", nargs="?", default=None)
+    p.set_defaults(fn=cmd_accounts_check)
+    p = a.add_parser("use", help="make an account the default")
+    p.add_argument("id"); p.set_defaults(fn=cmd_accounts_use)
+    p = a.add_parser("rename", help="rename an account")
+    p.add_argument("id"); p.add_argument("label"); p.set_defaults(fn=cmd_accounts_rename)
+    p = a.add_parser("remove", help="remove an account from the registry")
+    p.add_argument("id")
+    p.add_argument("--purge", action="store_true", help="also delete its saved login files")
+    p.set_defaults(fn=cmd_accounts_remove)
+    p = a.add_parser("import-connector", help="import accounts from muse-ai-connector")
+    p.add_argument("--from", dest="from_dir", default="~/.muse-bridge")
+    p.add_argument("--overwrite", action="store_true",
+                   help="replace cookies of accounts that already have a login")
+    p.set_defaults(fn=cmd_accounts_import_connector)
 
     sub.add_parser("chat", help="plain line-by-line chat (the default with no command "
                    "when the full-screen app can't run)").set_defaults(fn=_chat)
@@ -1736,7 +2013,9 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="made-up data for screenshots; never touches muse.ai")
     p.set_defaults(fn=cmd_tui)
-    sub.add_parser("status", help="VM, session count, unread, identity").set_defaults(fn=cmd_status)
+    p = sub.add_parser("status", help="VM, session count, unread, identity")
+    p.add_argument("--all", action="store_true", help="status of every account, in parallel")
+    p.set_defaults(fn=cmd_status)
     p = sub.add_parser("threads", help="list chats and side chats")
     p.add_argument("--all", dest="archived", action="store_true", help="include archived")
     p.set_defaults(fn=cmd_threads)
@@ -1967,6 +2246,8 @@ def build_parser():
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    if getattr(args, "muse_account", None):
+        set_selected_account(args.muse_account)
     if args.cmd is None:
         from . import tui
         bun = tui.should_open()
@@ -1985,7 +2266,7 @@ def main(argv=None):
             # Flush here: with a block-buffered pipe, a closed reader only
             # surfaces at flush time, which would otherwise be after this handler.
             sys.stdout.flush()
-        except AuthError as e:
+        except (AuthError, account_store.AccountError) as e:
             print(f"auth error: {e}", file=sys.stderr)
             sys.exit(2)
         except GatewayError as e:
