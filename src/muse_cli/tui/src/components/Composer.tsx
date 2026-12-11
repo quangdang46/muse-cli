@@ -21,7 +21,7 @@ export const SLASH = [
   { cmd: "/accounts", args: "", desc: "Accounts overview" },
   { cmd: "/rename-account", args: "[name|number]", desc: "Rename an account" },
   { cmd: "/remove-account", args: "[name|number]", desc: "Remove an account" },
-  { cmd: "/login", args: "", desc: "Sign in again from your browser" },
+  { cmd: "/rescan", args: "", desc: "Auto-import accounts from Chrome profiles" },
   { cmd: "/help", args: "", desc: "Keys and commands" },
   { cmd: "/quit", args: "", desc: "Leave muse-cli" },
 ]

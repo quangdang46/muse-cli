@@ -330,6 +330,94 @@ def login_profiles():
     return sorted(rows, key=lambda r: (r["browser"], r["profile"]))
 
 
+def read_all_logins(key_for=_safe_storage_key, decrypt=_aes_cbc_decrypt):
+    """Every browser profile's muse.ai login, decrypted, for auto-import.
+
+    Returns {"logins": [...], "skipped": [...]}. A login row carries
+    browser/profile/expires plus the cookie jar (values stay in memory;
+    callers must never print them). Profiles whose hatch_sess expired or
+    cannot be read land in skipped with the reason. The keychain is asked
+    at most once per Chromium browser, and only for browsers that hold an
+    unexpired login.
+    """
+    now = time.time()
+    logins, skipped = [], []
+
+    def note(browser, profile, reason):
+        skipped.append({"browser": browser, "profile": profile,
+                        "reason": reason})
+
+    for path in _firefox_paths():
+        profile = os.path.basename(os.path.dirname(path))
+        try:
+            rows = _muse_rows(path, FIREFOX_SQL)
+        except BrowserCookieError as e:
+            note("firefox", profile, str(e))
+            continue
+        jar = [{"name": name, "domain": host, "path": cpath or "/",
+                "secure": bool(secure), "expires": _firefox_expires(expiry),
+                "value": value or ""}
+               for host, name, cpath, secure, expiry, value in rows]
+        sess = [c for c in jar if c["name"] == "hatch_sess" and c["value"]]
+        if not sess:
+            continue
+        jar = [c for c in jar if not c["expires"] or c["expires"] > now]
+        live = [c["expires"] for c in jar if c["name"] == "hatch_sess"]
+        if not live:
+            note("firefox", profile, "muse.ai login has expired")
+            continue
+        logins.append({"browser": "firefox", "profile": profile,
+                       "expires": max(live), "jar": jar})
+
+    if not supported():
+        note("chrome", None,
+             "reading Chromium profiles directly is macOS-only; "
+             "log in with Firefox or use `accounts login`")
+        return {"logins": logins, "skipped": skipped}
+
+    keys = {}
+    for name, profile, path in cookie_stores():
+        try:
+            rows = _muse_rows(path)
+        except BrowserCookieError as e:
+            note(name, profile, str(e))
+            continue
+        sess = [r for r in rows if r[1] == "hatch_sess" and (r[5] or r[6])]
+        if not sess:
+            continue
+        live_rows = [r for r in rows if not r[4] or _expires(r[4]) > now]
+        live = [_expires(r[4]) for r in live_rows
+                if r[1] == "hatch_sess" and (r[5] or r[6])]
+        if not live:
+            note(name, profile, "muse.ai login has expired")
+            continue
+        try:
+            if name not in keys:
+                _, service, account = BROWSERS[name]
+                try:
+                    keys[name] = key_for(service, account)
+                except BrowserCookieError as e:
+                    keys[name] = e
+            key = keys[name]
+            if isinstance(key, BrowserCookieError):
+                raise key
+            jar = [{"name": cname, "domain": host, "path": cpath or "/",
+                    "secure": bool(secure), "expires": _expires(expires),
+                    "value": _decrypt(blob, key, host, decrypt) if blob else value}
+                   for host, cname, cpath, secure, expires, value, blob
+                   in live_rows]
+        except (BrowserCookieError, OSError) as e:
+            note(name, profile, str(e))
+            continue
+        if not any(c["name"] == "hatch_sess" and c["value"] for c in jar):
+            note(name, profile, "no valid hatch_sess cookie")
+            continue
+        logins.append({"browser": name, "profile": profile,
+                       "expires": max(live), "jar": jar})
+    logins.sort(key=lambda r: (r["browser"], r["profile"]))
+    return {"logins": logins, "skipped": skipped}
+
+
 # -- dedicated sign-in window -------------------------------------------------
 # Like muse-ai-connector (playwright-core + persistent Chrome profile): each
 # account gets its own Chrome profile, the user signs in at muse.ai in a

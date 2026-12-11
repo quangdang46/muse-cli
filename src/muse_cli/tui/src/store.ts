@@ -45,7 +45,7 @@ export type Overlay =
   | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename" | "add_account" | "rename_account"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void;
       alt?: { label: string; run: () => void } }
-  | { kind: "login"; accountId: string; title: string; body: string }
+  | { kind: "connect"; accountId: string; title: string; body: string }
   | { kind: "accounts"; index?: number; notice?: AccountNotice | null }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
   | { kind: "quote" }
@@ -114,7 +114,7 @@ export type State = {
   mailThread: Loadable<MailMessage[]> & { id?: string }
   files: Loadable<ChatFile[]>
   selected: Record<View, number>
-  loginBusy: boolean
+  syncBusy: boolean
 }
 
 // Below SIDEBAR_AUTO columns the chat list hides unless asked for; below SIDEBAR_MIN it never fits.
@@ -171,7 +171,7 @@ export function initialState(): State {
     mailThread: { status: "idle" },
     files: { status: "idle" },
     selected: { chat: 0, feed: 0, goals: 0, ideas: 0, tasks: 0, mail: 0, files: 0 },
-    loginBusy: false,
+    syncBusy: false,
   }
 }
 

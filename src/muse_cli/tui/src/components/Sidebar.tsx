@@ -19,7 +19,8 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const accountIndex = useS((s) => s.sidebarAccountIndex)
   const version = useS((s) => s.version)
   const bridgePath = useS((s) => s.bridgePath)
-  const [hoverRemove, setHoverRemove] = useState<string | null>(null)
+  const [hoverAction, setHoverAction] = useState<string | null>(null)
+  const syncBusy = useS((st) => st.syncBusy)
   const now = useNow()
   const loading = sessions.status === "loading" && !sessions.data
   const tick = useTick(80, loading)
@@ -65,7 +66,10 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
               <text fg={theme.text} attributes={TextAttributes.BOLD} selectable={false}>Accounts ›</text>
             </box>
             <box flexGrow={1} />
-            <box onMouseDown={() => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })}>
+            <box onMouseDown={() => { if (!syncBusy) void ctl.syncChromeAccounts() }}>
+              <text fg={syncBusy ? theme.textFaint : theme.link} selectable={false}>{syncBusy ? "⟳ …" : "⟳ Import"}</text>
+            </box>
+            <box marginLeft={1} onMouseDown={() => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })}>
               <text fg={theme.link} selectable={false}>+ Add</text>
             </box>
           </box>
@@ -84,8 +88,9 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             const level = usageLevel(a.usage)
             const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
             const summary = on ? usageSummary(a.usage) : ""
-            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 9)
-            const hovered = hoverRemove === a.id
+            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 16)
+            const hoveredRemove = hoverAction === `remove:${a.id}`
+            const hoveredRename = hoverAction === `rename:${a.id}`
             return (
               <box key={a.id} flexDirection="column" flexShrink={0} backgroundColor={selected ? theme.selection : on ? theme.card : undefined}>
                 <box flexDirection="row" height={1} flexShrink={0}
@@ -102,16 +107,28 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                   {usage ? <text fg={usageColor} attributes={level === "warn" || level === "crit" ? TextAttributes.BOLD : 0} selectable={false} marginRight={1}>{usage}</text> : null}
                   {badges ? <text fg={a.approvals ? theme.yellow : theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
                   <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
-                  <box flexShrink={0} backgroundColor={hovered || selected ? theme.selection : undefined}
-                    onMouseOver={() => setHoverRemove(a.id)}
-                    onMouseOut={() => setHoverRemove((h) => (h === a.id ? null : h))}
+                  <box flexShrink={0} backgroundColor={hoveredRename || selected ? theme.selection : undefined}
+                    onMouseOver={() => setHoverAction(`rename:${a.id}`)}
+                    onMouseOut={() => setHoverAction((h) => (h === `rename:${a.id}` ? null : h))}
+                    onMouseDown={(e) => {
+                      // Rename this account without switching to it first.
+                      e.stopPropagation()
+                      ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
+                      ctl.promptRenameAccount(a.id)
+                    }}>
+                    <text fg={hoveredRename || selected ? theme.link : theme.textMuted}
+                      attributes={TextAttributes.BOLD} selectable={false}>{` ✎ `}</text>
+                  </box>
+                  <box flexShrink={0} backgroundColor={hoveredRemove || selected ? theme.selection : undefined}
+                    onMouseOver={() => setHoverAction(`remove:${a.id}`)}
+                    onMouseOut={() => setHoverAction((h) => (h === `remove:${a.id}` ? null : h))}
                     onMouseDown={(e) => {
                       // Remove this account without switching to it first.
                       e.stopPropagation()
                       ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" })
                       ctl.confirmRemoveAccount(a.id)
                     }}>
-                    <text fg={hovered || selected ? theme.red : theme.textMuted}
+                    <text fg={hoveredRemove || selected ? theme.red : theme.textMuted}
                       attributes={TextAttributes.BOLD} selectable={false}>{` ✕ `}</text>
                   </box>
                 </box>
@@ -129,7 +146,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
           })}
           <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)} onMouseDown={() => ctl.openAccountsOverview()}>
             <text fg={theme.textFaint} selectable={false} wrapMode="none">
-              {truncate("/accounts · ✕ remove · r rename", Math.max(6, contentWidth - titleInset - 1))}
+              {truncate("⟳ import · ✎ rename · ✕ remove", Math.max(6, contentWidth - titleInset - 1))}
             </text>
           </box>
         </box>

@@ -62,7 +62,7 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
     { id: "older", group: "Actions", label: "Load older messages", run: () => (ctl.go("chat"), ctl.loadOlder()) },
     { id: "sidebar", group: "Actions", label: shown ? "Hide the chat list" : "Show the chat list", hint: "Ctrl+B", run: () => ctl.store.set({ sidebarOpen: !shown, sidebarPeek: false }) },
     { id: "refresh", group: "Actions", label: "Refresh chats", run: () => ctl.refreshSessions() },
-    { id: "login", group: "Actions", label: "Sign in again from the browser", run: () => ctl.login() },
+    { id: "rescan-chrome", group: "Accounts", icon: "⟳", label: "Rescan Chrome profiles (auto-import accounts)", run: () => void ctl.syncChromeAccounts() },
     { id: "help", group: "Actions", label: "Keys and commands", hint: "F1", run: () => ctl.setOverlay({ kind: "help" }) },
     { id: "quit", group: "Actions", label: "Quit", hint: "Ctrl+Q", run: () => ctl.onQuit() },
   )
@@ -666,52 +666,35 @@ export function Confirm(props: { title: string; body: string; confirm: string; d
   )
 }
 
-export const SIGN_IN_URL = "https://muse.ai/"
-
-/** Connect/sign-in dialog: dedicated Chrome first, default-browser and
- *  copy-the-URL fallbacks when Chrome won't open. No profile picker. */
-export function LoginPrompt(props: { accountId: string; title: string; body: string }) {
+/** Connect notice: no manual sign-in flow — sign in at muse.ai in any
+ *  Chrome profile, then rescan and the account imports itself. */
+export function ConnectPrompt(props: { accountId: string; title: string; body: string }) {
   const { ctl } = useApp()
-  const renderer = useRenderer()
-  const [idx, setIdx] = useState(0)
+  const busy = useS((st) => st.syncBusy)
   const options = [
-    { label: "Open Chrome to sign in", hint: "own window for this account",
-      run: () => void ctl.login(props.accountId, { browser: "dedicated" }) },
-    { label: "Open muse.ai in default browser", hint: "if Chrome doesn't open",
-      run: () => void ctl.login(props.accountId, { browser: "default" }) },
-    { label: "Copy sign-in URL", hint: SIGN_IN_URL,
-      run: () => {
-        const ok = copyText(renderer, SIGN_IN_URL)
-        ctl.toast(ok ? `Copied ${SIGN_IN_URL} — paste it into any browser and sign in`
-                     : "This terminal can't set the clipboard", ok ? "success" : "error")
-        // Stay open: copying is a step toward signing in, not the end.
-      } },
+    { label: busy ? "Scanning Chrome profiles…" : "Rescan Chrome profiles",
+      hint: "auto-import muse.ai logins",
+      run: () => { if (!busy) void ctl.syncChromeAccounts() } },
   ]
-  useListKeys(options.length, idx, setIdx, (i) => options[i]?.run())
+  useListKeys(options.length, 0, () => {}, (i) => options[i]?.run())
   return (
     <Modal width={62} title={props.title} top={8}>
       <box height={1} />
       <text fg={theme.text} wrapMode="word">{props.body}</text>
       <box height={1} />
-      {options.map((o, i) => {
-        const on = i === idx
-        return (
-          <box key={o.label} flexDirection="row" height={1}
-            backgroundColor={on ? theme.selection : undefined}
-            onMouseDown={() => { setIdx(i); o.run() }}>
-            <text fg={theme.link} flexShrink={0}>{on ? "› " : "  "}</text>
-            <text fg={on ? theme.text : theme.textSoft} attributes={on ? TextAttributes.BOLD : 0} wrapMode="none">
-              {o.label}
-            </text>
-            <box flexGrow={1} />
-            <text fg={theme.textFaint} flexShrink={0}>{o.hint}</text>
-            <text>{" "}</text>
-          </box>
-        )
-      })}
+      {options.map((o) => (
+        <box key={o.label} flexDirection="row" height={1}
+          backgroundColor={theme.selection}
+          onMouseDown={() => o.run()}>
+          <text fg={theme.link} flexShrink={0}>{"› "}</text>
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none">{o.label}</text>
+          <box flexGrow={1} />
+          <text fg={theme.textFaint} flexShrink={0}>{o.hint}</text>
+          <text>{" "}</text>
+        </box>
+      ))}
       <box flexDirection="row" gap={2} marginTop={1}>
-        <Kbd k="↑↓" label="Move" dim />
-        <Kbd k="↵" label="Choose" dim />
+        <Kbd k="↵" label="Rescan" dim />
         <Kbd k="esc" label="Cancel" dim />
       </box>
     </Modal>
@@ -742,15 +725,15 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     try { setNotice(await ctl.checkAccount(a.id)) } finally { setBusyId(null) }
   }
   const confirmRemove = (a: Account, purge: boolean) => ctl.confirmRemoveAccount(a.id, purge)
-  type Action = { label: string; hint: string; run: (a: Account) => void }
+  type Action = { label: string; short: string; hint: string; run: (a: Account) => void }
   const actions: Action[] = [
-    { label: "Switch to this account", hint: "s", run: (a) => { ctl.setOverlay(null); void ctl.switchAccount(a.id) } },
-    { label: "Check now", hint: "c", run: (a) => { setActionsFor(null); void runCheck(a) } },
-    { label: "Sign in again / Connect", hint: "l", run: (a) => void ctl.askLogin(a.id) },
-    { label: "Rename…", hint: "r", run: (a) => ctl.promptRenameAccount(a.id) },
-    { label: "Remove account…", hint: "x", run: (a) => confirmRemove(a, false) },
-    { label: "Remove + purge saved login…", hint: "", run: (a) => confirmRemove(a, true) },
-    { label: "Back to cards", hint: "", run: () => setActionsFor(null) },
+    { label: "Switch to this account", short: "Switch", hint: "s", run: (a) => { ctl.setOverlay(null); void ctl.switchAccount(a.id) } },
+    { label: "Check now", short: "Check", hint: "c", run: (a) => { setActionsFor(null); void runCheck(a) } },
+    { label: "Rescan Chrome profiles", short: "Rescan", hint: "l", run: () => { setActionsFor(null); void ctl.syncChromeAccounts() } },
+    { label: "Rename…", short: "Rename", hint: "r", run: (a) => ctl.promptRenameAccount(a.id) },
+    { label: "Remove account…", short: "Remove", hint: "x", run: (a) => confirmRemove(a, false) },
+    { label: "Remove + purge saved login…", short: "Purge", hint: "", run: (a) => confirmRemove(a, true) },
+    { label: "Back to cards", short: "Back", hint: "", run: () => setActionsFor(null) },
   ]
   const inActions = !!actionsFor && accounts.some((a) => a.id === actionsFor)
   const actionAccount = inActions ? accounts.find((a) => a.id === actionsFor)! : current
@@ -829,7 +812,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
               <box flexDirection="row" flexShrink={0}>
                 {actions.slice(0, 5).map((act) => (
                   <box key={act.label} marginLeft={1} onMouseDown={() => act.run(a)}>
-                    <text fg={theme.link}>{act.label.replace("…", "").replace(" to this account", "").replace(" / Connect", "")}</text>
+                    <text fg={theme.link}>{act.short}</text>
                   </box>
                 ))}
               </box>
@@ -874,6 +857,9 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
         <Kbd k="↵" label="Actions" dim />
         <Kbd k="s c l r x" label="Quick actions" dim />
         <box flexGrow={1} />
+        <box onMouseDown={() => void ctl.syncChromeAccounts()}>
+          <text fg={theme.link}>⟳ Import</text>
+        </box>
         <box onMouseDown={() => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" })}>
           <text fg={theme.link}>+ Add</text>
         </box>
@@ -924,6 +910,7 @@ export const HELP: [string, [string, string][]][] = [
       ["Ctrl+K", "command palette: accounts, chats, spaces, actions"],
       ["Ctrl+1…9", "switch account (all accounts stay online)"],
       ["/accounts", "accounts overview: ↑↓ pick an account, x remove, r rename"],
+      ["⟳ Import", "accounts auto-import from Chrome profiles signed in at muse.ai; rescan after signing in"],
       ["Ctrl+K", "palette also has Remove account / Rename account per account"],
       ["/remove-account", "remove an account (asks first); /rename-account renames"],
       ["right-click", "that menu belongs to your terminal, not muse-cli"],
@@ -942,7 +929,7 @@ export const HELP: [string, [string, string][]][] = [
     [
       ["↵", "send"],
       ["Shift+↵  Ctrl+J", "new line"],
-      ["/", "commands: /account /accounts /new /rename /feed /login …"],
+      ["/", "commands: /account /accounts /rescan /new /rename /feed …"],
       ["Ctrl+R", "quote a message with your next reply"],
       ["Ctrl+G", "dictate, then stop to put the text in the box (or click 🎙)"],
       ["↑ in an empty box", "bring back what you sent"],

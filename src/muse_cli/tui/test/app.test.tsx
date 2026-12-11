@@ -81,13 +81,18 @@ describe("App", () => {
   test("sidebar hints account actions; ↑ selects an account, x removes it", async () => {
     const { setup: s, frame, store } = await mount(144, 44)
     const f = await frame((x) => x.includes("Accounts") && x.includes("Work"))
-    expect(f).toContain("/accounts · ✕ remove · r rename")
+    expect(f).toContain("⟳ import · ✎ rename · ✕ remove")
 
-    // Tab into the sidebar, ↑ past the first chat lands on the last account.
+    // Tab into the sidebar, ↑ past the first chat lands on the last
+    // account (Research, auto-imported at boot); ↑ again reaches Work.
+    await frame((x) => x.includes("Research"))
     s.mockInput.pressTab()
     await Bun.sleep(60)
     s.mockInput.pressArrow("up")
     await frame((x) => x.includes("›") && x.includes("x Remove"))
+    expect(store.get().sidebarAccountIndex).toBe(2)
+    s.mockInput.pressArrow("up")
+    await Bun.sleep(60)
     expect(store.get().sidebarAccountIndex).toBe(1)
     s.mockInput.pressKey("x")
     await frame((x) => x.includes("Remove Work?"))
@@ -101,12 +106,21 @@ describe("App", () => {
     if (overlay?.kind === "prompt") expect(overlay.target).toBe("work")
   })
 
-  test("sidebar ✕ removes that account without switching; version footer shows", async () => {
-    const { setup: s, frame, store } = await mount(144, 44)
-    const f = await frame((x) => x.includes("Work") && x.includes("✕") && x.includes("muse-cli 0.0.0-test"))
+  test("sidebar ✎ renames and ✕ removes that account without switching; version footer shows", async () => {
+    const { setup: s, frame, store, ctl } = await mount(144, 44)
+    const f = await frame((x) => x.includes("Work") && x.includes("✎") && x.includes("✕") && x.includes("⟳ Import") && x.includes("muse-cli 0.0.0-test"))
     expect(store.get().activeAccountId).toBe("personal")
-    const lines = f.split("\n")
-    const y = lines.findIndex((l) => l.includes("Work") && l.includes("✕"))
+    let lines = f.split("\n")
+    let y = lines.findIndex((l) => l.includes("Work") && l.includes("✎"))
+    await s.mockMouse.click(lines[y]!.indexOf("✎"), y)
+    await frame((x) => x.includes("Rename Work"))
+    expect(store.get().overlay?.kind).toBe("prompt")
+    expect((store.get().overlay as any).target).toBe("work")
+    expect(store.get().activeAccountId).toBe("personal")
+    ctl.setOverlay(null)
+    const f2 = await frame((x) => x.includes("Work") && x.includes("✕") && !x.includes("Rename Work"))
+    lines = f2.split("\n")
+    y = lines.findIndex((l) => l.includes("Work") && l.includes("✕"))
     await s.mockMouse.click(lines[y]!.indexOf("✕"), y)
     const confirm = await frame((x) => x.includes("Remove Work?") && x.includes("Remove + purge"))
     expect(confirm).toContain("Remove keeps its saved")
@@ -115,34 +129,20 @@ describe("App", () => {
     expect(store.get().activeAccountId).toBe("personal")
   })
 
-  test("connect dialog: copy URL stays open, default browser is a fallback", async () => {
+  test("connect dialog only offers rescanning Chrome profiles", async () => {
     const { setup: s, frame, store, ctl, fake } = await mount(144, 44)
-    await frame((x) => x.includes("Accounts") && x.includes("Work"))
-    let copied = ""
-    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
-      copied = text
-      return true
-    }
-    ctl.askLogin("work")
-    const f = await frame((x) => x.includes("Open Chrome to sign in") &&
-      x.includes("Open muse.ai in default browser") && x.includes("Copy sign-in URL"))
-    expect(f).toContain("https://muse.ai/")
-    // ↓↓ to Copy sign-in URL, Enter copies and the dialog stays open.
-    s.mockInput.pressArrow("down")
-    await Bun.sleep(60)
-    s.mockInput.pressArrow("down")
-    await Bun.sleep(60)
+    await frame((x) => x.includes("Accounts") && x.includes("Research"))
+    ctl.askConnect("work")
+    const f = await frame((x) => x.includes("Rescan Chrome profiles"))
+    expect(f).toContain("any Chrome profile")
+    expect(f).not.toContain("Open Chrome to sign in")
+    expect(f).not.toContain("default browser")
+    expect(f).not.toContain("Copy sign-in URL")
+    const before = fake.sent.filter((r: any) => r.method === "accounts_sync_chrome").length
     s.mockInput.pressEnter()
-    await frame((x) => x.includes("Copied https://muse.ai/"))
-    expect(copied).toBe("https://muse.ai/")
-    expect(store.get().overlay?.kind).toBe("login")
-    // ↑ to the default-browser fallback, Enter sends browser:"default".
-    s.mockInput.pressArrow("up")
-    await Bun.sleep(60)
-    s.mockInput.pressEnter()
-    await frame(() => fake.sent.some((r: any) => r.method === "login"))
-    expect(fake.sent.find((r: any) => r.method === "login")?.params)
-      .toEqual({ account_id: "work", browser: "default" })
+    await frame(() => fake.sent.filter((r: any) => r.method === "accounts_sync_chrome").length > before)
+    expect(fake.sent.some((r: any) => r.method === "login")).toBe(false)
+    expect(store.get().overlay?.kind).toBe("connect")
   })
 
   test("accounts overview shows cards with meter, expiry warning and actions", async () => {
@@ -174,10 +174,10 @@ describe("App", () => {
     await frame((x) => x.includes("✓ Work: signed in"))
     expect(fake.sent.some((r: any) => r.method === "account_check" && r.params.account_id === "work")).toBe(true)
 
-    // Sign in again (l) opens the Chrome sign-in prompt for the selected card.
+    // Rescan (l) scans Chrome profiles for auto-import.
+    const syncsBefore = fake.sent.filter((r: any) => r.method === "accounts_sync_chrome").length
     s.mockInput.pressKey("l")
-    await frame((x) => x.includes("Open Chrome to sign in"))
-    expect(store.get().overlay?.kind).toBe("login")
+    await frame(() => fake.sent.filter((r: any) => r.method === "accounts_sync_chrome").length > syncsBefore)
   })
 
   test("typing and Enter sends, and the reply renders", async () => {
@@ -304,9 +304,9 @@ describe("App", () => {
   })
 
   test("the sign-in screen appears without a login", async () => {
-    const { frame } = await mount(100, 30, { authFails: true })
+    const { frame } = await mount(100, 30, { authFails: true, chromeImport: false })
     const f = await frame((x) => x.includes("signed in"))
-    expect(f).toContain("sign in from browser")
+    expect(f).toContain("rescan Chrome profiles")
   })
 
   test("Ctrl+G records and Ctrl+G again puts the transcript in the box without sending it", async () => {
@@ -968,8 +968,8 @@ describe("App", () => {
     await frame((x) => x.includes("On call"))
     const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
     fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
-    await frame((x) => x.includes("muse.ai login expired") && x.includes("Open Chrome to sign in"))
-    expect(store.get().overlay?.kind).toBe("login")
+    await frame((x) => x.includes("muse.ai login expired") && x.includes("Rescan Chrome profiles"))
+    expect(store.get().overlay?.kind).toBe("connect")
     expect(store.get().voiceCall).toBe("idle")
   })
 

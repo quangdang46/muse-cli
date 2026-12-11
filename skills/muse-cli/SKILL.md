@@ -189,7 +189,8 @@ Never print cookie values from any of them.
 ```bash
 muse-cli accounts list                       # ids, labels, sign-in status, vm ids
 muse-cli auth profiles                       # browser profiles holding a muse.ai login
-muse-cli accounts add work --browser dedicated  # opens a browser window on work's own profile; user signs in there (waits up to 10 min)
+muse-cli accounts sync-chrome                   # MAIN path: auto-import every Chrome profile's muse.ai login as an account (--dry-run previews, writes nothing)
+muse-cli accounts add work --browser dedicated  # manual fallback: opens a browser window on work's own profile; user signs in there (waits up to 10 min)
 muse-cli accounts add work --profile <p>     # or save that profile's login as account "work"
 muse-cli accounts login work --browser dedicated  # re-sign-in in the account's dedicated profile
 muse-cli accounts login work --browser default    # fallback: opens muse.ai in the default browser, waits for login to appear/change
@@ -208,6 +209,16 @@ muse-cli accounts rename work "Work Muse"
 muse-cli accounts remove work --purge        # any account incl. default (not the last one); --purge deletes its files
 ```
 
+Auto-import is the main path: the user signs each account in once in its
+own Chrome (Chromium/Brave/Edge/Arc, macOS) or Firefox profile, and the
+app detects every profile's muse.ai login on first connect and imports
+it in the background (`accounts_updated` event), deduping profiles that
+hold the same account by vm_id (newest cookie wins), refreshing known
+accounts' cookies, and never deleting anything. Expired/unreadable
+profiles are reported in the summary's `skipped` with reasons; cookie
+values are never printed. `MUSE_CLI_AUTO_IMPORT=0` disables the startup
+scan; `accounts sync-chrome [--dry-run]` runs it on demand and prints
+`{imported, updated, skipped}` JSON.
 `--browser dedicated` needs no pre-existing browser profile and scans
 none: it opens a fresh Chrome/Chromium window (install Google Chrome if
 missing) with a profile kept at `accounts/<id>/browser-profile`, waits up

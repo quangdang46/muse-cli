@@ -41,7 +41,8 @@ export type Account = {
   usage_error?: string | null
 }
 
-/** A browser profile holding a muse.ai login, for picking which account to connect. */
+/** Outcome of scanning Chrome profiles for muse.ai logins and importing them. */
+export type ChromeSyncSummary = { imported: number; updated: number; skipped: number }
 
 export type Session = {
   account_id?: string
@@ -195,6 +196,7 @@ export type Events = {
     | { state: "error"; message: string; kind?: "auth" }
   )
   log: { account_id?: string; level: string; text: string }
+  accounts_updated: { accounts?: Account[]; active_account_id?: string; summary?: ChromeSyncSummary }
   exit: { code: number | null; reason: string }
 }
 
@@ -208,7 +210,7 @@ export type Methods = {
   account_rename: [{ account_id: string; label: string }, { accounts: Account[]; active_account_id: string }]
   account_remove: [{ account_id: string; purge?: boolean }, { accounts: Account[]; active_account_id: string }]
   account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
-  login: [A & { browser?: string; profile?: string }, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
+  accounts_sync_chrome: [{}, { accounts: Account[]; active_account_id?: string; summary: ChromeSyncSummary }]
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
   open: [A & { session_id: string | null; title: string; limit?: number; refresh?: boolean; cached?: boolean }, { chat: Chat; messages: Message[]; cached?: boolean }]
   history: [A & { limit?: number; before_seq?: number }, { messages: Message[] }]

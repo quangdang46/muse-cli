@@ -9,17 +9,6 @@ export function approvalExpired(a: Approval, now = Date.now()) {
   return a.expires_at_ms !== null && a.expires_at_ms > 0 && a.expires_at_ms <= now
 }
 
-/** The useful part of a failed sign-in log: the lines that say what broke,
- *  not a generic "log in and try again" tail. */
-export function loginFailureDetail(log: string): string {
-  const lines = log.split("\n").map((l) => l.trim()).filter(Boolean)
-  const telling = lines.filter((l) =>
-    /error|fail|chrome|chromium|browser|cookie|timeout|timed out|closed|not found|no such|denied|exit|refused|lock/i.test(l) &&
-    !/^sign-in failed\.? log in at muse\.ai/i.test(l))
-  const picked = (telling.length ? telling : lines).slice(-3)
-  return picked.join(" ") || "Could not read a muse.ai login."
-}
-
 export function sameApprovalOption(a: ApprovalOption, b: ApprovalOption) {
   return a.kind === b.kind && (a.scope ?? null) === (b.scope ?? null)
 }
@@ -33,6 +22,15 @@ function sameApproval(a: Approval, b: Approval) {
     a.options.every((o, i) => sameApprovalOption(o, b.options[i]!) && o.label === b.options[i]!.label)
 }
 
+/** "Imported 2, updated 1" — the toast for a Chrome-profile scan. */
+export function chromeSyncText(sum: { imported: number; updated: number; skipped: number }): string {
+  const parts = []
+  if (sum.imported) parts.push(`Imported ${sum.imported}`)
+  if (sum.updated) parts.push(`updated ${sum.updated}`)
+  if (!parts.length) return "No new muse.ai logins found in Chrome profiles"
+  return `${parts.join(", ")} account${sum.imported + sum.updated === 1 ? "" : "s"} from Chrome`
+}
+
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
@@ -44,6 +42,8 @@ export class Controller {
   private generation = 0
   private usageTimer?: ReturnType<typeof setInterval>
   private usagePending = new Set<string>()
+  private syncPromise: Promise<{ sum: { imported: number; updated: number; skipped: number } | null; error?: string }> | null = null
+  private autoSynced = false
   /** Account management can queue behind slow gateway work in the bridge;
    *  30 s was short enough to toast "account_add took longer than 30 s"
    *  while the bridge was still creating the account. Tests shrink this. */
@@ -123,7 +123,7 @@ export class Controller {
         if (this.s.phase !== "ready") return
         if (d.state === "offline" && was !== "offline") this.toast("Lost the connection. Reconnecting…", "error")
         if (d.state === "online" && was === "offline") this.toast("Back online", "success")
-        if (d.state === "auth_needed") this.askLogin()
+        if (d.state === "auth_needed") this.askConnect()
       }),
       b.on("message", (d) => {
         if (!this.isFocused(d.account_id)) {
@@ -188,7 +188,7 @@ export class Controller {
         }
         this.resetDictation()
         if (d.state === "error") {
-          if (d.kind === "auth") this.askLogin()
+          if (d.kind === "auth") this.askConnect()
           this.toast(d.message, "error")
           return
         }
@@ -231,6 +231,18 @@ export class Controller {
         this.toast(
           this.isFocused(d.account_id) ? d.text : `${this.accountLabel(d.account_id)}: ${d.text}`,
           d.level === "error" ? "error" : "info")
+      }),
+      b.on("accounts_updated", (d) => {
+        // Background auto-import finished in the bridge. Refresh the list;
+        // when our own sync request is in flight its response toasts, so
+        // don't double-report the same import.
+        if (d.accounts?.length) this.setAccounts(d.accounts)
+        else void this.refreshAccounts()
+        const sum = d.summary
+        if (!this.syncPromise && sum && (sum.imported > 0 || sum.updated > 0)) {
+          this.toast(chromeSyncText(sum), "success")
+          void this.refreshUsage()
+        }
       }),
       b.on("exit", () => {
         this.resetDictation()
@@ -294,6 +306,7 @@ export class Controller {
       })
       if (res.auth_error && (res.accounts?.length ?? 1) <= 1) {
         this.store.set({ phase: "auth", phaseDetail: res.auth_error })
+        this.autoSyncChrome()
         return
       }
       await this.openChat(res.chat, { quiet: true })
@@ -302,8 +315,9 @@ export class Controller {
       void this.refreshAccounts()
       void this.refreshUsage()
       this.startUsageTimer()
-      if (res.auth_error) this.askLogin(active)
+      if (res.auth_error) this.askConnect(active)
       else if (res.connection_error) this.toast(res.connection_error, "error")
+      this.autoSyncChrome()
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "auth") {
         this.store.set({ phase: "auth", phaseDetail: e.message })
@@ -585,7 +599,7 @@ export class Controller {
       void this.refreshAccounts()
       void this.refreshUsage()
       this.startUsageTimer()
-      if (res.auth_error) this.askLogin(accountId)
+      if (res.auth_error) this.askConnect(accountId)
     } catch (e) {
       if (gen !== this.generation) return
       this.toast(`${this.accountLabel(accountId)}: ${errText(e)}`, "error")
@@ -617,7 +631,7 @@ export class Controller {
       dropPending()
       this.toast(`Added account "${res.account.label}"`, "success")
       await this.switchAccount(res.account.id, { skipConnect: true })
-      void this.askLogin(res.account.id)
+      void this.askConnect(res.account.id)
     } catch (e) {
       if (e instanceof BridgeError && e.kind === "timeout") {
         await this.refreshAccounts()
@@ -626,7 +640,7 @@ export class Controller {
         if (created) {
           this.toast(`Added account "${created.label}"`, "success")
           await this.switchAccount(created.id, { skipConnect: created.has_cookies === false })
-          if (created.has_cookies === false) void this.askLogin(created.id)
+          if (created.has_cookies === false) void this.askConnect(created.id)
           return
         }
         this.toast(`"${clean}" is still being added — it will appear in Accounts shortly.`, "info")
@@ -638,77 +652,91 @@ export class Controller {
     }
   }
 
-  async login(accountId = this.s.activeAccountId, choice?: { browser?: string; profile?: string }) {
-    if (this.s.loginBusy) return
-    const dedicated = choice?.browser === "dedicated"
-    const fallback = choice?.browser === "default"
-    // Feedback first, before any switching: choosing "Open browser to
-    // sign in" used to wait for a full account switch + connect before
-    // the bridge was even asked to open the browser, which read as
-    // "login doesn't open a browser".
-    this.store.set({
-      loginBusy: true, overlay: null,
-      phaseDetail: dedicated
-        ? "Opening Chrome to sign in at muse.ai…"
-        : fallback
-          ? "Opening muse.ai in your default browser…"
-          : "Reading your muse.ai login from the browser…",
-    })
-    this.toast(dedicated
-      ? `Opening Chrome for ${this.accountLabel(accountId)} — sign in at muse.ai there and this account connects itself.`
-      : fallback
-        ? `Opening muse.ai in your default browser for ${this.accountLabel(accountId)} — sign in there, then come back here.`
-        : `Reading the muse.ai login for ${this.accountLabel(accountId)}…`, "info")
-    try {
-      if (accountId !== this.s.activeAccountId) {
-        await this.switchAccount(accountId, { skipConnect: true })
-      }
-      const res = await this.bridge.request("login", {
-        account_id: accountId,
-        ...(choice?.browser ? { browser: choice.browser } : {}),
-        ...(choice?.profile ? { profile: choice.profile } : {}),
-      }, dedicated || fallback ? 660_000 : 180_000)
-      this.setAccounts(res.accounts, accountId)
-      if (res.ok) {
-        this.toast(`Signed in to ${this.accountLabel(accountId)}`, "success")
-        this.store.set({ loginBusy: false, overlay: null })
-        if (this.s.phase !== "ready") await this.boot(accountId)
-        else await this.switchAccount(accountId, { force: true })
-        void this.refreshUsage()
-      } else {
-        const detail = loginFailureDetail(res.log)
-        this.store.set({ loginBusy: false, phaseDetail: detail })
-        this.toast(`Sign-in failed for ${this.accountLabel(accountId)}: ${detail}`, "error")
-        // Back to the connect prompt so retrying is one keypress away.
-        if (this.s.phase === "ready") void this.askLogin(accountId)
-      }
-    } catch (e) {
-      this.store.set({ loginBusy: false, phaseDetail: errText(e) })
-      this.toast(`Sign-in failed for ${this.accountLabel(accountId)}: ${errText(e)}`, "error")
-      if (this.s.phase === "ready") void this.askLogin(accountId)
-    }
+  /** Scan Chrome profiles once after boot, in the background: accounts
+   *  the user signed in to at muse.ai in any Chrome profile import
+   *  themselves, no manual login flow. */
+  private autoSyncChrome() {
+    if (this.autoSynced) return
+    this.autoSynced = true
+    void this.syncChromeAccounts({ auto: true })
   }
 
-  /** Prompt to (re)connect an account: a fresh Chrome window with this
-   *  account's own profile first, with a default-browser fallback and a
-   *  copyable sign-in URL when Chrome won't open. No browser-profile
-   *  scanning/picking — that was slow, could hang, and could export
-   *  another account's login. A brand-new account has no cookies yet,
-   *  so it is "Connect", not "expired". */
-  askLogin(accountId = this.s.activeAccountId) {
+  /** Detect muse.ai logins in Chrome profiles and import/update the
+   *  matching accounts. Manual rescans toast the summary either way;
+   *  the boot-time auto scan only speaks up when something changed. */
+  async syncChromeAccounts(opts: { auto?: boolean } = {}): Promise<void> {
+    if (this.syncPromise) {
+      // A manual rescan during the boot auto-scan still gets feedback
+      // and its summary, instead of silently joining the background scan.
+      if (!opts.auto) this.toast("Scanning Chrome profiles for muse.ai logins…", "info")
+      const { sum, error } = await this.syncPromise
+      if (!opts.auto) {
+        if (error) this.toast(`Chrome scan failed: ${error}`, "error")
+        else if (sum) this.toast(chromeSyncText(sum), sum.imported || sum.updated ? "success" : "info")
+      }
+      return
+    }
+    const run = (async () => {
+      this.store.set({ syncBusy: true })
+      if (!opts.auto) this.toast("Scanning Chrome profiles for muse.ai logins…", "info")
+      try {
+        const res = await this.bridge.request("accounts_sync_chrome", {}, this.accountTimeoutMs)
+        const before = new Set(this.s.accounts.map((a) => a.id))
+        // Never let a scan move focus: active_account_id only names a
+        // boot target when there is no usable account yet.
+        if (res.accounts?.length) this.setAccounts(res.accounts)
+        const sum = res.summary ?? { imported: 0, updated: 0, skipped: 0 }
+        const changed = sum.imported > 0 || sum.updated > 0
+        if (changed || !opts.auto) this.toast(chromeSyncText(sum), changed ? "success" : "info")
+        if (changed) {
+          void this.refreshUsage()
+          // Close a stale Connect notice once its account has a login.
+          const overlay = this.s.overlay
+          if (overlay?.kind === "connect") {
+            const row = this.s.accounts.find((a) => a.id === overlay.accountId)
+            if (row && row.has_cookies !== false) this.store.set({ overlay: null })
+          }
+          if (this.s.phase === "auth") {
+            const target = res.active_account_id ??
+              res.accounts.find((a) => !before.has(a.id))?.id ?? res.accounts[0]?.id
+            if (target) await this.boot(target)
+          }
+        }
+        if (!opts.auto && this.s.phase === "ready" && this.s.connection === "auth_needed") {
+          const row = this.s.accounts.find((a) => a.id === this.s.activeAccountId)
+          if (row && row.has_cookies !== false) {
+            await this.switchAccount(this.s.activeAccountId, { force: true })
+          }
+        }
+        return { sum }
+      } catch (e) {
+        if (!opts.auto) this.toast(`Chrome scan failed: ${errText(e)}`, "error")
+        return { sum: null, error: errText(e) }
+      } finally {
+        this.store.set({ syncBusy: false })
+        this.syncPromise = null
+      }
+    })()
+    this.syncPromise = run
+    await run
+  }
+
+  /** Notice for an account with no usable login: there is no manual
+   *  sign-in flow any more — sign in at muse.ai in any Chrome profile
+   *  and rescan; the account imports itself. A brand-new account has
+   *  no cookies yet, so it is "Connect", not "expired". */
+  askConnect(accountId = this.s.activeAccountId) {
     const row = this.s.accounts.find((a) => a.id === accountId)
     const label = this.accountLabel(accountId)
     const fresh = row?.has_cookies === false
     const title = fresh ? `Connect ${label}` : `${label}: muse.ai login expired`
     const overlay = this.s.overlay
-    if (overlay?.kind === "login" && overlay.title === title) return
+    if (overlay?.kind === "connect" && overlay.title === title) return
     this.setOverlay({
-      kind: "login",
+      kind: "connect",
       accountId,
       title,
-      body: fresh
-        ? "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account connects itself when you're done. If Chrome doesn't open, use your default browser or copy the sign-in URL."
-        : "A Chrome window will open with this account's own profile. Sign in at muse.ai there — this account reconnects itself when you're done. If Chrome doesn't open, use your default browser or copy the sign-in URL.",
+      body: "Sign in at muse.ai in any Chrome profile, then rescan — muse-cli detects the login and imports the account automatically. One Chrome profile per account works best.",
     })
   }
 
@@ -806,7 +834,7 @@ export class Controller {
       } else {
         this.endVoiceCall(attempt)
       }
-      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      if (e instanceof BridgeError && e.kind === "auth") this.askConnect()
       this.toast(errText(e), "error")
     }
   }
@@ -848,7 +876,7 @@ export class Controller {
     }
     this.endVoiceCall(d.attempt_id)
     if (d.state === "error") {
-      if (d.kind === "auth") this.askLogin()
+      if (d.kind === "auth") this.askConnect()
       this.toast(d.message || "The call failed.", "error")
     } else if (d.state === "ended" && d.reason && d.reason !== "hung up") this.toast(`Call ended: ${d.reason}.`, "info")
   }
@@ -881,7 +909,7 @@ export class Controller {
         thinkingSince: null,
         awaiting: false,
       }))
-      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      if (e instanceof BridgeError && e.kind === "auth") this.askConnect()
       else if (e instanceof BridgeError && e.kind === "not_found") {
         this.toast("This chat was deleted. Back to your main chat.", "error")
         await this.openChat({ session_id: null, title: "main chat" })
@@ -1053,7 +1081,9 @@ export class Controller {
         else this.setOverlay({ kind: "prompt", title: "Rename chat", placeholder: "New title", initial: this.s.chat.title, action: "rename" })
         return true
       case "login":
-        this.login()
+      case "sync":
+      case "rescan":
+        void this.syncChromeAccounts()
         return true
       case "accounts":
         this.openAccountsOverview()
@@ -1193,7 +1223,7 @@ export class Controller {
       if (accountId !== this.s.activeAccountId) return
       const off = e instanceof BridgeError && (e.code?.endsWith("_not_enabled") === true || (view === "mail" && e.code === "emailMailboxNotFound"))
       this.store.set({ [key]: { ...cur, status: "error", error: errText(e), off } } as any)
-      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      if (e instanceof BridgeError && e.kind === "auth") this.askConnect()
     }
   }
 

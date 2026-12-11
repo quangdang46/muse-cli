@@ -8,7 +8,7 @@ export function Splash() {
   const { ctl } = useApp()
   const phase = useS((s) => s.phase)
   const detail = useS((s) => s.phaseDetail)
-  const busy = useS((s) => s.loginBusy)
+  const busy = useS((s) => s.syncBusy)
   const version = useS((s) => s.version)
   const demo = useS((s) => s.demo)
   const { width, height } = useTerminalDimensions()
@@ -17,10 +17,10 @@ export function Splash() {
 
   useKeyboard((key) => {
     if (key.defaultPrevented || key.eventType === "release" || key.ctrl || key.meta) return
-    if (phase === "auth" && (key.name === "l" || key.name === "return") && !busy) ctl.login()
+    if (phase === "auth" && (key.name === "l" || key.name === "return") && !busy) void ctl.syncChromeAccounts()
     if (phase === "fatal" && !busy) {
       if (key.name === "r") ctl.boot()
-      if (key.name === "l") ctl.login()
+      if (key.name === "l") void ctl.syncChromeAccounts()
     }
     if ((phase === "auth" || phase === "fatal") && (key.name === "q" || key.name === "escape")) ctl.onQuit()
   })
@@ -66,8 +66,8 @@ export function Splash() {
             Let's get you signed in
           </text>
           <text fg={theme.textSoft} wrapMode="word">
-            Log in at muse.ai in Firefox, or in Chrome, Brave, Arc or Edge on macOS, then press L. muse-cli copies that login to this computer; your
-            password never leaves the browser.
+            Sign in at muse.ai in any Chrome profile (one profile per account), then press L to rescan. muse-cli detects those logins and imports
+            the accounts automatically; your password never leaves the browser.
           </text>
           {detail ? (
             <text fg={theme.textMuted} wrapMode="word">
@@ -75,7 +75,7 @@ export function Splash() {
             </text>
           ) : null}
           <box flexDirection="row" gap={3}>
-            <Kbd k="L" label="sign in from browser" />
+            <Kbd k="L" label="rescan Chrome profiles" />
             <Kbd k="Q" label="quit" />
           </box>
         </box>
@@ -101,7 +101,7 @@ export function Splash() {
           </text>
           <box flexDirection="row" flexWrap="wrap" justifyContent="center" columnGap={2}>
             <Kbd k="R" label="retry" />
-            <Kbd k="L" label="use browser login" />
+            <Kbd k="L" label="rescan Chrome profiles" />
             <Kbd k="Q" label="quit" />
           </box>
         </box>
