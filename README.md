@@ -256,6 +256,7 @@ muse-cli accounts check                           # probe every account's sign-i
 muse-cli accounts refresh work                    # re-read work's login from its dedicated browser profile, no window
 muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
 muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
+muse-cli accounts import --label work < cookies.json  # import one account's cookies JSON from stdin
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages

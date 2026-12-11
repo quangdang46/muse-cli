@@ -81,6 +81,95 @@ class RegistryTest(unittest.TestCase):
             self.assertFalse(rows[0]["imported"])
 
 
+class AccountsImportStdinTest(unittest.TestCase):
+    def cookie(self, name="hatch_sess", value="import-secret", domain=".muse.ai",
+               expires=9999999999):
+        return {"name": name, "value": value, "domain": domain, "path": "/",
+                "secure": True, "expires": expires}
+
+    def run_import(self, tmp, payload, label="Work", overwrite=False,
+                   fetch=None):
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(cli, "CONFIG_DIR", tmp), \
+                patch.object(cli.sys, "stdin", io.StringIO(text)), \
+                patch.object(cli, "fetch_session_info",
+                             fetch or (lambda cookies: {"vm_id": "vm-imported"})), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            cli.cmd_accounts_import(argparse.Namespace(
+                label=label, overwrite=overwrite))
+        return stdout.getvalue(), stderr.getvalue()
+
+    def test_import_array_creates_account_without_printing_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout, stderr = self.run_import(tmp, [self.cookie()])
+            row = json.loads(stdout)
+            self.assertEqual((row["id"], row["status"], row["vm_id"],
+                              row["has_cookies"], row["imported"]),
+                             ("work", "signed_in", "vm-imported", True, 1))
+            self.assertNotIn("import-secret", stdout + stderr)
+            dest = os.path.join(tmp, "accounts", "work", "cookies.txt")
+            self.assertEqual(stat.S_IMODE(os.stat(dest).st_mode), 0o600)
+            with open(dest) as fh:
+                self.assertIn("hatch_sess\timport-secret", fh.read())
+
+    def test_import_object_format_and_filters_foreign_and_expired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout, _ = self.run_import(tmp, {"id": "x", "label": "ignored",
+                                              "cookies": [
+                self.cookie(),
+                self.cookie(name="other", value="nope", domain="auth.meta.com"),
+                self.cookie(name="stale", value="old", expires=1),
+                self.cookie(name="sub", value="sub", domain="api.muse.ai"),
+            ]})
+            self.assertEqual(json.loads(stdout)["imported"], 1)
+            with open(os.path.join(tmp, "accounts", "work", "cookies.txt")) as fh:
+                body = fh.read()
+            self.assertNotIn("nope", body)
+            self.assertNotIn("stale", body)
+            self.assertNotIn("sub", body)
+
+    def test_bad_input_and_missing_hatch_sess_create_no_account(self):
+        for payload in ("not json", {"cookies": "nope"},
+                        [self.cookie(name="other")],
+                        [self.cookie(expires=1)]):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(accounts.AccountError):
+                    self.run_import(tmp, payload)
+                rows, _ = accounts.list_accounts(tmp)
+                self.assertEqual([r["id"] for r in rows], ["default"])
+                self.assertFalse(os.path.exists(os.path.join(tmp, "accounts")))
+
+    def test_duplicate_vm_rolls_back_and_removes_new_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            accounts.touch(tmp, "default", status="signed_in", vm_id="vm-same")
+            with self.assertRaises(SystemExit):
+                self.run_import(tmp, [self.cookie()],
+                                fetch=lambda cookies: {"vm_id": "vm-same"})
+            rows, _ = accounts.list_accounts(tmp)
+            self.assertEqual([r["id"] for r in rows], ["default"])
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "accounts", "work")))
+
+    def test_overwrite_replaces_existing_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_import(tmp, [self.cookie(value="old-secret")],
+                            fetch=lambda cookies: {"vm_id": "vm-old"})
+            with self.assertRaisesRegex(accounts.AccountError, "--overwrite"):
+                self.run_import(tmp, [self.cookie(value="new-secret")])
+            stdout, _ = self.run_import(
+                tmp, [self.cookie(value="new-secret")], overwrite=True,
+                fetch=lambda cookies: {
+                    "vm_id": "vm-new" if "new-secret" in cookies else "vm-old"})
+            row = json.loads(stdout)
+            self.assertEqual((row["id"], row["vm_id"]), ("work", "vm-new"))
+            with open(os.path.join(tmp, "accounts", "work", "cookies.txt")) as fh:
+                body = fh.read()
+            self.assertIn("hatch_sess\tnew-secret", body)
+            self.assertNotIn("old-secret", body)
+
+
 class AccountConfigTest(unittest.TestCase):
     def test_load_config_isolates_node_and_paths_per_account(self):
         with tempfile.TemporaryDirectory() as tmp:
