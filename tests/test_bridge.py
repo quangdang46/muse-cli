@@ -602,6 +602,44 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(self.messages(), [4, 5])
 
 
+class SwitchCacheTest(unittest.TestCase):
+    def test_second_connect_and_open_skip_gateway(self):
+        b, gw, clock, _events = make()
+        gw.events = [ev(1, "user", "hi"), ev(2, "assistant", "hello")]
+        first = b.dispatch("connect", {})
+        self.assertEqual(first["identity"], {"name": "Muse"})
+        opened = b.dispatch("open", {"session_id": None, "title": "main chat"})
+        self.assertEqual([m["seq"] for m in opened["messages"]], [1, 2])
+        calls = list(gw.calls)
+        # Switching away and back: no identity refetch, no history refetch.
+        again = b.dispatch("connect", {})
+        self.assertTrue(again["cached"])
+        reopened = b.dispatch("open", {"session_id": None, "title": "main chat", "cached": True})
+        self.assertTrue(reopened["cached"])
+        self.assertEqual([m["seq"] for m in reopened["messages"]], [1, 2])
+        self.assertEqual(gw.calls, calls)
+        # A background poll keeps the cache current for the next switch.
+        gw.events.append(ev(3, "assistant", "while you were away"))
+        b.next_poll = clock.t
+        b.tick()
+        reopened = b.dispatch("open", {"session_id": None, "title": "main chat", "cached": True})
+        self.assertEqual([m["seq"] for m in reopened["messages"]], [1, 2, 3])
+        # refresh bypasses the cache (after a fresh login).
+        gw.events.append(ev(4, "assistant", "fresh"))
+        refreshed = b.dispatch("open", {"session_id": None, "title": "main chat",
+                                        "refresh": True})
+        self.assertNotIn("cached", refreshed)
+        self.assertEqual(refreshed["messages"][-1]["seq"], 4)
+
+    def test_identity_cache_expires(self):
+        b, gw, clock, _events = make()
+        b.dispatch("connect", {})
+        clock.t += bridge.IDENTITY_TTL + 1
+        self.assertIsNone(b.cached_connect())
+        b.dispatch("connect", {})
+        self.assertEqual([c for c, _ in gw.calls].count("identity"), 2)
+
+
 class LoginTest(unittest.TestCase):
     def test_captures_output_and_failure(self):
         b, *_ = make()

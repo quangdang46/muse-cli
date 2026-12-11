@@ -38,6 +38,8 @@ UNREAD_POLL = 30   # seconds between unread-count reads while online
 # upgrade to a snapshot subscription or adaptive poll if bandwidth matters.
 APPROVAL_POLL = 5  # seconds between sentinel approval reads while online
 POLL_LIMIT = 20    # events per poll; more than a reply burst ever adds
+IDENTITY_TTL = 300  # seconds a fetched identity stays fresh for `connect`
+HISTORY_CACHE_MAX = 1000  # events kept per chat for instant account switches
 FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
@@ -585,6 +587,12 @@ class Backend:
         self.after = []
         self._after_local = threading.local()
         self._health = None
+        # Switch-speed caches, read by the supervisor's fast path from
+        # request threads while the worker thread updates them.
+        self._cache_lock = threading.Lock()
+        self._identity = None
+        self._identity_at = 0
+        self._history_cache = {}   # session_id -> {"events", "chat", "at"}
 
     # -- state the plain chat shares (overridden by the demo) ---------------
     def load_state(self):
@@ -760,6 +768,7 @@ class Backend:
         finally:
             self.next_poll = self.clock() + (self.send_poll if t.sending else self.interval("idle_poll"))
         self.failures = 0
+        self.cache_history(t.session_id, events)
         t.update(events, self.clock())
 
     def fetch_approvals(self):
@@ -818,6 +827,8 @@ class Backend:
         self.emit("unread", d)
 
     def chat_gone(self, session_id):
+        with self._cache_lock:
+            self._history_cache.pop(session_id, None)
         if self.tracker.active and self.tracker.session_id == session_id:
             self.tracker.close()
         if self.load_state().get("session_id") == session_id:
@@ -912,6 +923,64 @@ class Backend:
             raise BadRequest("no chat is open; call `open` first")
         return self.tracker.session_id
 
+    # -- switch-speed caches -------------------------------------------------
+    def cache_history(self, session_id, events, chat=None):
+        """Merge fetched/polled events into the per-chat cache.
+
+        Polls keep this current while the account is in the background,
+        so switching back can render from cache and let the next poll
+        deliver anything newer as events instead of refetching history
+        on the switch path."""
+        if not events and chat is None:
+            return
+        with self._cache_lock:
+            entry = self._history_cache.setdefault(
+                session_id, {"events": [], "chat": None, "at": 0})
+            by_seq = {e.get("seq") or 0: e for e in entry["events"]}
+            for ev in events:
+                by_seq[ev.get("seq") or 0] = ev
+            entry["events"] = [by_seq[k] for k in sorted(by_seq)][-HISTORY_CACHE_MAX:]
+            if chat is not None:
+                entry["chat"] = chat
+            entry["at"] = self.clock()
+
+    def cached_open(self, session_id, title=None, limit=40):
+        """Open result from cache, or None. Safe from any thread."""
+        with self._cache_lock:
+            entry = self._history_cache.get(session_id)
+            if not entry or not entry["events"]:
+                return None
+            events = list(entry["events"])
+            chat = entry["chat"] or chat_of(session_id, title)
+        return {"chat": chat, "messages": to_messages(events)[-limit:],
+                "cached": True}
+
+    def cached_connect(self):
+        """Connect result from state already held, or None.
+
+        Only when the gateway is up and the identity is still fresh:
+        switching to an already-monitored account must not reconnect
+        or refetch session info. Safe from any thread."""
+        with self._cache_lock:
+            ident, at = self._identity, self._identity_at
+        if self._gw is None or ident is None:
+            return None
+        if self.clock() - at > IDENTITY_TTL:
+            return None
+        st = self.load_state()
+        return _stamped(
+            {"account_id": self.account_id,
+             "account_label": self.account_label,
+             "vm_id": self._gw.vm_id,
+             "chat": chat_of(st.get("session_id"), st.get("title")),
+             "identity": ident, "cached": True})
+
+    def clear_caches(self):
+        with self._cache_lock:
+            self._identity = None
+            self._identity_at = 0
+            self._history_cache = {}
+
     def m_ping(self, p):
         return _stamped({"pong": True})
 
@@ -919,6 +988,9 @@ class Backend:
         return {}
 
     def m_connect(self, p):
+        cached = self.cached_connect()
+        if cached is not None:
+            return cached
         gw = self.gw()
         st = self.load_state()
         try:
@@ -927,6 +999,9 @@ class Backend:
             ident = None
             if _auth_refused(e):
                 self.note_health("signed_out")
+        if ident is not None:
+            with self._cache_lock:
+                self._identity, self._identity_at = ident, self.clock()
         name = ident.get("name") if isinstance(ident, dict) else None
         if name:
             self.note_health("signed_in", vm_id=gw.vm_id, identity_name=name)
@@ -1028,6 +1103,7 @@ class Backend:
                 ok = False
                 buf.write(f"sign-in failed: {e}\n")
         if ok:
+            self.clear_caches()  # a fresh login may be a different account
             usage_store.clear_usage_cache(self.account_id)
             if self.voice is not None:
                 self.voice.stop()
@@ -1049,13 +1125,27 @@ class Backend:
     def m_open(self, p):
         sid = _str(p, "session_id", required=False)
         title = p.get("title") if isinstance(p.get("title"), str) else None
+        limit = _int(p, "limit", 40)
+        if p.get("cached") and not p.get("refresh"):
+            cached = self.cached_open(sid, title, limit)
+            if cached is not None:
+                # Render now; the poll due immediately refreshes in the
+                # background and emits anything newer as events.
+                if not (self.tracker.active and self.tracker.session_id == sid):
+                    with self._cache_lock:
+                        events = list(self._history_cache[sid]["events"])
+                    self.tracker.open(sid, events)
+                self.next_poll = self.clock()
+                self.save_state(dict(cached["chat"]))
+                return cached
         try:
-            events = self.history_events(sid, _int(p, "limit", 40))
+            events = self.history_events(sid, limit)
         except GatewayError as e:
             if sid and is_not_found(e):
                 self.chat_gone(sid)
             raise
         chat = chat_of(sid, title)
+        self.cache_history(sid, events, chat)
         self.tracker.open(sid, events)
         self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
@@ -1067,6 +1157,7 @@ class Backend:
         if before is not None:
             before = _int(p, "before_seq", None, low=1, high=2 ** 62)
         events = self.history_events(sid, _int(p, "limit", 40), before)
+        self.cache_history(sid, events)
         self.tracker.prime(events, newest=before is None)
         return {"messages": to_messages(events)}
 
@@ -1402,12 +1493,34 @@ class _Runtime:
     def start(self):
         self.thread.start()
 
+    def _prefetch(self):
+        """Open a background account's last chat into the history cache.
+
+        Deferred until the queue is idle so it never delays a user
+        request; afterwards the tracker polls it in the background and
+        the first switch to this account renders from cache."""
+        backend = self.backend
+        try:
+            st = backend.load_state()
+            try:
+                backend.m_open({"session_id": st.get("session_id"),
+                                "title": st.get("title"), "limit": 60})
+            except GatewayError as e:
+                if st.get("session_id") and is_not_found(e):
+                    backend.m_open({"session_id": None, "title": "main chat",
+                                    "limit": 60})
+                else:
+                    raise
+        except Exception:
+            pass  # state event already emitted; tick() handles reconnect
+
     def _run(self):
         backend = self.backend
         try:
             backend.gw()  # connect eagerly so every account is monitored
         except Exception:
             pass  # state event already emitted; tick() handles reconnect
+        prefetch_at = time.monotonic() + 0.5 if backend.background else None
         while not self.stop.is_set():
             timeout = min(1.0, max(0.01, backend.next_wake() - backend.clock()))
             try:
@@ -1429,6 +1542,11 @@ class _Runtime:
                 backend.tick()
             except Exception as e:
                 backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
+            if (prefetch_at is not None and item is None
+                    and time.monotonic() >= prefetch_at
+                    and backend.background and not backend.tracker.active):
+                prefetch_at = None
+                self._prefetch()
         # Answer anything still queued so no caller waits forever on a
         # removed/stopped account.
         while True:
@@ -1599,8 +1717,24 @@ class Supervisor:
         if method == "connect":
             self._set_focus(account_id)
         after = []
+        # Fast path: switching to an account that is already online with
+        # a cached transcript answers from cache instead of queueing
+        # behind that account's poll/approval gateway work. The worker
+        # poll refreshes in the background and emits newer messages.
+        fast = None
+        backend = runtime.backend
+        if method == "connect":
+            fast = backend.cached_connect()
+        elif method == "open" and params.get("cached") and not params.get("refresh"):
+            sid = params.get("session_id") or None
+            if backend.tracker.active and backend.tracker.session_id == sid:
+                fast = backend.cached_open(
+                    sid, params.get("title"),
+                    params.get("limit") if isinstance(params.get("limit"), int) else 40)
+                if fast is not None:
+                    backend.next_poll = backend.clock()
         try:
-            result, after = runtime.call(method, params)
+            result, after = (fast, []) if fast is not None else runtime.call(method, params)
         except Exception as e:
             if audio_start:
                 with self._lock:

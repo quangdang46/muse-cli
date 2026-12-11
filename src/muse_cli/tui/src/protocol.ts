@@ -210,7 +210,7 @@ export type Methods = {
   account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
   login: [A & { browser?: string; profile?: string }, { ok: boolean; log: string; account_id?: string; accounts?: Account[]; active_account_id?: string }]
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
-  open: [A & { session_id: string | null; title: string; limit?: number }, { chat: Chat; messages: Message[] }]
+  open: [A & { session_id: string | null; title: string; limit?: number; refresh?: boolean; cached?: boolean }, { chat: Chat; messages: Message[]; cached?: boolean }]
   history: [A & { limit?: number; before_seq?: number }, { messages: Message[] }]
   send: [A & { text: string; in_reply_to?: string }, { sent: boolean; baseline: number }]
   new_chat: [A & { title?: string }, { chat: Chat }]
