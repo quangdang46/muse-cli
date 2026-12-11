@@ -15,6 +15,8 @@ import threading
 import time
 
 STATUSES = ("signed_in", "signed_out", "unknown")
+# Opt-in approval automation per account; default off, never implicit.
+AUTO_APPROVE_POLICIES = ("off", "safe", "all")
 # Every account runtime persists health from its own thread; registry
 # read-modify-write must not interleave or accounts.json corrupts.
 _REGISTRY_LOCK = threading.RLock()
@@ -42,7 +44,7 @@ def _default_account():
     at = _now()
     return {"id": "default", "label": "default", "path": ".", "status": "unknown",
             "created_at": at, "last_used_at": None, "last_checked_at": None,
-            "vm_id": None, "identity_name": None}
+            "vm_id": None, "identity_name": None, "auto_approve": "off"}
 
 
 def _normalize(entry):
@@ -53,6 +55,8 @@ def _normalize(entry):
     account["label"] = str(entry.get("label") or account["id"])
     if account["status"] not in STATUSES:
         account["status"] = "unknown"
+    if account.get("auto_approve") not in AUTO_APPROVE_POLICIES:
+        account["auto_approve"] = "off"
     # Only two shapes are trusted: the legacy root, or accounts/<own id>.
     if account["path"] not in (".", os.path.join("accounts", account["id"])):
         account["path"] = "." if account["id"] == "default" else os.path.join("accounts", account["id"])
@@ -174,6 +178,7 @@ def public_account(config_dir, account, active_id):
         "created_at": account.get("created_at"),
         "last_used_at": account.get("last_used_at"),
         "last_checked_at": account.get("last_checked_at"),
+        "auto_approve": account.get("auto_approve") or "off",
     }
 
 
@@ -279,6 +284,21 @@ def _rename_account(config_dir, account_id, label):
     account["label"] = str(label).strip()
     save_registry(config_dir, registry)
     return account
+
+
+def set_auto_approve(config_dir, account_id, policy):
+    if policy not in AUTO_APPROVE_POLICIES:
+        raise AccountError(
+            f"auto-approve policy must be one of {', '.join(AUTO_APPROVE_POLICIES)}")
+    with _REGISTRY_LOCK:
+        registry = load_registry(config_dir)
+        for account in registry["accounts"]:
+            if account["id"] == account_id:
+                account["auto_approve"] = policy
+                save_registry(config_dir, registry)
+                return account
+        known = ", ".join(a["id"] for a in registry["accounts"])
+        raise AccountError(f"unknown account '{account_id}' (known: {known})")
 
 
 def set_active(config_dir, account_id):

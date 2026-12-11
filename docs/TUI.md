@@ -281,6 +281,7 @@ because every account's main chat is `session_id: null`.
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
 | `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses only removing the last remaining account (the default account can be removed while others remain). Demo accounts are removed in memory |
 | `account_rename` | `{"account_id", "label"}` | `{"accounts", "active_account_id"}`; renames in the registry and live runtime (demo: in memory) |
+| `account_auto_approve` | `{"account_id", "policy": "off"\|"safe"\|"all"}` | sets that account's opt-in approval automation (registry `auto_approve`, default off) and applies it to waiting cards. safe = read-only-looking cards; all = everything except the never-list (money, delete, send/post, credentials/permissions, destructive shell), which always asks. Auto-decisions use `allow_once` only (never a persistent scope), emit `auto_approved` + a log toast, and are kept in the backend's approval history |
 | `account_usage` | `{"account_id"?}` | `{"account_id", "label", "usage": Usage\|null, "error": str\|null}`; plan usage/quota for that account (see PROTOCOL.md), cached 5 minutes per account. Never raises: failures come back in `error`. Account rows also carry `usage_percent` when a fresh cached value exists (null = unlimited or not checked yet); rows never fetch |
 | `login_profiles` | `{"account_id"?}` | `{"profiles": [{"browser", "profile", "expires"}]}`; browser profiles holding a muse.ai login (no cookie values, nothing decrypted), for the sign-in picker. Demo mode returns an empty list |
 | `login` | `{"account_id"?, "browser"?, "profile"?}` | `{"ok": bool, "log": str, "accounts", "active_account_id"}`; runs `auth export` for that account with its output captured, reconnects on success. `browser`/`profile` pick the exact browser profile holding this account's login (from `login_profiles`); omitted keeps the auto newest-login choice, which for a second account usually lands on the first account and is refused as a duplicate. `browser: "dedicated"` opens a browser window on the account's own profile (`accounts/<id>/browser-profile`, kept and reused) and waits up to 10 minutes for sign-in at muse.ai there, then exports — the picker's first row |
@@ -310,6 +311,7 @@ because every account's main chat is `session_id: null`.
 | `email_thread` | `{"id"}` | `{"messages": [...same rows as _email_message]}` |
 | `files` | `{"limit": 200}` | `{"files": [{"seq", "message_id", "path", "kind", "mime", "label", "byte_len"}]}` for the active chat, newest first, uploads and presented files included |
 | `download` | `{"path", "dir"?}` | `{"rows": [...save_resources rows]}`; default dir `~/Downloads/muse` |
+| `image_preview` | `{"path"}` | `{"data": base64, "mime", "bytes"}`; PNG/JPEG/GIF/WebP only, capped at 8 MiB, cached per account runtime. The TUI renders it inline (see Images) |
 | `dictation_start` | `{"recording_id": str}` | `{"starting": true}`; starts asynchronous setup and reports the outcome in `dictation` events |
 | `dictation_stop` | `{"recording_id": str, "cancel"?: bool}` | `{"stopping": true}` after stopping the recorder, while the worker drains PCM and waits for the final transcript. `cancel: true` abandons that recording and returns `{"stopping": false}` |
 | `ping` | `{}` | `{"pong": true}` |
@@ -326,3 +328,31 @@ account; the app aggregates pending approvals across accounts, each labelled
 with its account.
 
 The bridge also exits when its stdin closes.
+
+### Images in the terminal
+
+Image files in a message render inline above their download chip, using
+OpenTUI's native `<image>` renderable (PNG/JPEG/WebP/GIF decode in the
+native layer). Bytes come from the bridge's `image_preview` method —
+sandbox paths are not reachable from the TUI — and are cached per path
+for the session. A failed preview just leaves the chip.
+
+Protocol selection (`src/terminal-image.ts`): OpenTUI supports kitty
+graphics, sixel, and a Unicode quadrant-block fallback, and probes the
+terminal itself, so the default is `auto` except where env detection is
+more reliable than probing:
+
+- **WezTerm, kitty, Ghostty** (direct): kitty graphics. WezTerm also
+  speaks iTerm2 OSC 1337 and sixel, but OpenTUI has no OSC 1337 path.
+- **herdr** (multiplexer): blocks by default. herdr only passes kitty
+  graphics through and only with `[experimental] kitty_graphics = true`
+  in `~/.config/herdr/config.toml`; with that enabled, set
+  `MUSE_CLI_IMAGE_PROTOCOL=kitty` (or herdr's `PI_FORCE_IMAGE_PROTOCOL=kitty`)
+  for real pixels.
+- **tmux**: blocks (kitty passthrough misplaces images).
+- **iTerm2**: blocks (no kitty graphics; sixel sizing is unreliable).
+
+Override with `MUSE_CLI_IMAGE_PROTOCOL=auto|kitty|sixel|blocks|off`;
+`off` restores chip-only transcripts. OpenTUI's own
+`OPENTUI_IMAGE_PROTOCOL` / `OPENTUI_GRAPHICS=false` also apply under
+`auto`.

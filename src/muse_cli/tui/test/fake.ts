@@ -138,6 +138,13 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         row.label = String(params.label).trim()
         return { accounts, active_account_id: accountId }
       }
+      case "account_auto_approve": {
+        const row = accounts.find((a) => a.id === params.account_id)
+        if (!row) throw { kind: "bad_request", message: `unknown account '${params.account_id}'` }
+        if (!["off", "safe", "all"].includes(params.policy)) throw { kind: "bad_request", message: "bad policy" }
+        row.auto_approve = params.policy
+        return { accounts, active_account_id: accountId }
+      }
       case "account_remove": {
         const i = accounts.findIndex((a) => a.id === params.account_id)
         if (i < 0) throw { kind: "bad_request", message: `unknown account '${params.account_id}'` }
@@ -175,19 +182,24 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
       }
       case "accounts_sync_chrome": {
         if (opts.syncFails) throw { kind: "bad_request", message: opts.syncFails }
-        let imported = 0, updated = 0
+        // Same shape as the Python bridge: arrays of entry objects.
+        const imported: any[] = [], updated: any[] = []
         // Expired/never-connected accounts whose login is in Chrome get refreshed.
         for (const row of accounts) {
           if (row.has_cookies === false) {
             Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
-            updated++
+            updated.push({ browser: "chrome", profile: "Profile 4", vm_id: row.vm_id,
+              identity_name: row.identity_name ?? null, id: row.id, label: row.label })
           }
         }
         if (!authed && opts.chromeImport !== false) {
           authed = true
           const row = accounts[0]
-          if (row) Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
-          updated++
+          if (row) {
+            Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
+            updated.push({ browser: "chrome", profile: "Profile 4", vm_id: row.vm_id,
+              identity_name: row.identity_name ?? null, id: row.id, label: row.label })
+          }
         }
         if (opts.chromeImport !== false && !accounts.some((a) => a.id === "research")) {
           byAccount.research = fakeData()
@@ -196,10 +208,11 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
             identity_name: "Research Muse", vm_id: "vm-research", unread: 0, approvals: 0, thinking: false,
             last_used_at: null, last_checked_at: Math.floor(now / 1000),
             cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: 86 })
-          imported = 1
+          imported.push({ browser: "chrome", profile: "Profile 7", vm_id: "vm-research",
+            identity_name: "Research Muse", id: "research", label: "Research" })
         }
         return { accounts, active_account_id: accountId,
-          summary: { imported, updated, skipped: accounts.length - imported - updated } }
+          summary: { imported, updated, skipped: [] } }
       }
       case "sessions":
         return { sessions: data().sessions }
@@ -335,6 +348,9 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { stopping: true }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
+      case "image_preview":
+        // 1x1 transparent PNG
+        return { data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=", mime: "image/png", bytes: 68 }
       case "status":
         return { vm_id: "vm-test", sessions: data().sessions.length, unread: { total: 2 }, identity: {} }
       case "ping":

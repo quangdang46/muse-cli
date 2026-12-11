@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks, usageDetail } from "./format"
-import type { Account, Approval, ApprovalOption, Chat, Events, Message, Methods, Task, TaskRun } from "./protocol"
+import type { Account, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -22,13 +22,32 @@ function sameApproval(a: Approval, b: Approval) {
     a.options.every((o, i) => sameApprovalOption(o, b.options[i]!) && o.label === b.options[i]!.label)
 }
 
-/** "Imported 2, updated 1" — the toast for a Chrome-profile scan. */
-export function chromeSyncText(sum: { imported: number; updated: number; skipped: number }): string {
+/** Count of one summary field, whether the bridge sent entries or a number. */
+export function chromeSyncCount(field: ChromeSyncSummary[keyof ChromeSyncSummary] | undefined): number {
+  if (Array.isArray(field)) return field.length
+  return typeof field === "number" && field > 0 ? field : 0
+}
+
+function chromeSyncLabels(field: ChromeSyncSummary[keyof ChromeSyncSummary] | undefined): string[] {
+  if (!Array.isArray(field)) return []
+  return field.map((e) => e?.label || e?.identity_name || e?.id || "").filter(Boolean)
+}
+
+/** "Imported 2 (Research, ACC 2), updated 1 (www)" — Chrome-scan toast. */
+export function chromeSyncText(sum: ChromeSyncSummary): string {
+  const imported = chromeSyncCount(sum.imported)
+  const updated = chromeSyncCount(sum.updated)
   const parts = []
-  if (sum.imported) parts.push(`Imported ${sum.imported}`)
-  if (sum.updated) parts.push(`updated ${sum.updated}`)
+  if (imported) {
+    const labels = chromeSyncLabels(sum.imported)
+    parts.push(`Imported ${imported}${labels.length ? ` (${labels.join(", ")})` : ""}`)
+  }
+  if (updated) {
+    const labels = chromeSyncLabels(sum.updated)
+    parts.push(`updated ${updated}${labels.length ? ` (${labels.join(", ")})` : ""}`)
+  }
   if (!parts.length) return "No new muse.ai logins found in Chrome profiles"
-  return `${parts.join(", ")} account${sum.imported + sum.updated === 1 ? "" : "s"} from Chrome`
+  return `${parts.join(", ")} account${imported + updated === 1 ? "" : "s"} from Chrome`
 }
 
 export class Controller {
@@ -42,7 +61,7 @@ export class Controller {
   private generation = 0
   private usageTimer?: ReturnType<typeof setInterval>
   private usagePending = new Set<string>()
-  private syncPromise: Promise<{ sum: { imported: number; updated: number; skipped: number } | null; error?: string }> | null = null
+  private syncPromise: Promise<{ sum: ChromeSyncSummary | null; error?: string }> | null = null
   private autoSynced = false
   /** Account management can queue behind slow gateway work in the bridge;
    *  30 s was short enough to toast "account_add took longer than 30 s"
@@ -239,8 +258,9 @@ export class Controller {
         if (d.accounts?.length) this.setAccounts(d.accounts)
         else void this.refreshAccounts()
         const sum = d.summary
-        if (!this.syncPromise && sum && (sum.imported > 0 || sum.updated > 0)) {
+        if (!this.syncPromise && sum && (chromeSyncCount(sum.imported) > 0 || chromeSyncCount(sum.updated) > 0)) {
           this.toast(chromeSyncText(sum), "success")
+          this.settleConnectOverlay(sum)
           void this.refreshUsage()
         }
       }),
@@ -285,6 +305,10 @@ export class Controller {
   }
 
   toast(text: string, level: Toast["level"] = "info") {
+    // A never-connected account's "no cookies … run accounts login" error
+    // can arrive via log events, connection details, or request failures;
+    // its Connect/Rescan notice already covers it, so never toast it.
+    if (/no cookies|accounts login/i.test(text)) return
     const id = this.toastId++
     this.store.set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, level, at: Date.now() }] }))
     setTimeout(() => this.store.set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), level === "error" ? 6000 : 3500)
@@ -444,6 +468,28 @@ export class Controller {
         ? { label: "Remove, keep login", run: () => void this.removeAccount(a.id, false) }
         : { label: "Remove + purge", run: () => void this.removeAccount(a.id, true) },
     })
+  }
+
+  /** Opt-in approval automation for one account: off | safe | all.
+   *  Money/delete/send/credential/destructive cards always ask. */
+  async setAutoApprove(accountId: string, policy: "off" | "safe" | "all") {
+    const label = this.accountLabel(accountId)
+    try {
+      const res = await this.bridge.request("account_auto_approve",
+        { account_id: accountId, policy }, this.accountTimeoutMs)
+      this.setAccounts(res.accounts, res.active_account_id)
+      this.toast(policy === "off"
+        ? `Auto-approve off for ${label}`
+        : `Auto-approve ${policy} for ${label} — money, delete, send and destructive actions still ask`, "success")
+    } catch (e) {
+      this.toast(`Auto-approve for ${label} failed — ${errText(e)}`, "error")
+    }
+  }
+
+  cycleAutoApprove(accountId: string) {
+    const cur = this.s.accounts.find((a) => a.id === accountId)?.auto_approve ?? "off"
+    const next = cur === "off" ? "safe" : cur === "safe" ? "all" : "off"
+    void this.setAutoApprove(accountId, next)
   }
 
   async renameAccount(accountId: string, label: string): Promise<AccountNotice> {
@@ -672,7 +718,7 @@ export class Controller {
       const { sum, error } = await this.syncPromise
       if (!opts.auto) {
         if (error) this.toast(`Chrome scan failed: ${error}`, "error")
-        else if (sum) this.toast(chromeSyncText(sum), sum.imported || sum.updated ? "success" : "info")
+        else if (sum) this.toast(chromeSyncText(sum), chromeSyncCount(sum.imported) || chromeSyncCount(sum.updated) ? "success" : "info")
       }
       return
     }
@@ -686,16 +732,11 @@ export class Controller {
         // boot target when there is no usable account yet.
         if (res.accounts?.length) this.setAccounts(res.accounts)
         const sum = res.summary ?? { imported: 0, updated: 0, skipped: 0 }
-        const changed = sum.imported > 0 || sum.updated > 0
+        const changed = chromeSyncCount(sum.imported) > 0 || chromeSyncCount(sum.updated) > 0
         if (changed || !opts.auto) this.toast(chromeSyncText(sum), changed ? "success" : "info")
         if (changed) {
           void this.refreshUsage()
-          // Close a stale Connect notice once its account has a login.
-          const overlay = this.s.overlay
-          if (overlay?.kind === "connect") {
-            const row = this.s.accounts.find((a) => a.id === overlay.accountId)
-            if (row && row.has_cookies !== false) this.store.set({ overlay: null })
-          }
+          this.settleConnectOverlay(sum)
           if (this.s.phase === "auth") {
             const target = res.active_account_id ??
               res.accounts.find((a) => !before.has(a.id))?.id ?? res.accounts[0]?.id
@@ -719,6 +760,20 @@ export class Controller {
     })()
     this.syncPromise = run
     await run
+  }
+
+  /** After a Chrome scan, settle an open Connect notice: close it when
+   *  its account got a login; when the scan imported a *new* account
+   *  instead, the placeholder still has none — say how to remove it. */
+  private settleConnectOverlay(sum: ChromeSyncSummary) {
+    const overlay = this.s.overlay
+    if (overlay?.kind !== "connect") return
+    const row = this.s.accounts.find((a) => a.id === overlay.accountId)
+    if (row && row.has_cookies !== false) {
+      this.store.set({ overlay: null })
+    } else if (chromeSyncCount(sum.imported) > 0) {
+      this.toast(`"${this.accountLabel(overlay.accountId)}" still has no login — the imported account is separate. Remove this placeholder with ✕ in Accounts.`, "info")
+    }
   }
 
   /** Notice for an account with no usable login: there is no manual
@@ -1092,6 +1147,15 @@ export class Controller {
         const target = this.findAccount(arg)
         if (target) this.confirmRemoveAccount(target.id)
         else this.toast(`No account "${arg}". Accounts: ${this.s.accounts.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`)
+        return true
+      }
+      case "auto-approve": {
+        const parts = arg.split(/\s+/).filter(Boolean)
+        const policy = parts.find((x) => ["off", "safe", "all"].includes(x.toLowerCase()))?.toLowerCase() as "off" | "safe" | "all" | undefined
+        const target = this.findAccount(parts.filter((x) => x.toLowerCase() !== policy).join(" "))
+        if (!target) this.toast("No account to set auto-approve on")
+        else if (policy) void this.setAutoApprove(target.id, policy)
+        else this.toast(`Auto-approve for ${target.label}: ${target.auto_approve ?? "off"} — /auto-approve off|safe|all`)
         return true
       }
       case "rename-account": {

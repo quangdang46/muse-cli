@@ -37,12 +37,25 @@ export type Account = {
   approvals?: number
   thinking?: boolean
   active?: boolean
+  auto_approve?: "off" | "safe" | "all"
   usage?: AccountUsage | null
   usage_error?: string | null
 }
 
-/** Outcome of scanning Chrome profiles for muse.ai logins and importing them. */
-export type ChromeSyncSummary = { imported: number; updated: number; skipped: number }
+/** One account a Chrome-profile scan imported or refreshed (bridge shape). */
+export type ChromeSyncEntry = {
+  id?: string | null; label?: string; browser?: string; profile?: string
+  vm_id?: string; identity_name?: string | null; reason?: string
+}
+
+/** Outcome of scanning Chrome profiles for muse.ai logins and importing
+ *  them. The bridge sends arrays of entries; numbers are tolerated so an
+ *  older bridge/fake cannot break the toast. */
+export type ChromeSyncSummary = {
+  imported: number | ChromeSyncEntry[]
+  updated: number | ChromeSyncEntry[]
+  skipped: number | ChromeSyncEntry[]
+}
 
 export type Session = {
   account_id?: string
@@ -184,6 +197,7 @@ export type Events = {
   idle: { account_id?: string; session_id: string | null; replied: boolean }
   unread: { account_id?: string; [key: string]: unknown }
   approvals: { account_id?: string; pending: Approval[] }
+  auto_approved: { account_id?: string; id: string; action?: string; title?: string; risk?: string; policy?: string }
   dictation: { account_id?: string; recording_id: string } & (
     | { state: "installing" }
     | { state: "recording" }
@@ -209,6 +223,7 @@ export type Methods = {
   account_add: [{ label: string }, { account: Account; accounts: Account[]; active_account_id: string }]
   account_rename: [{ account_id: string; label: string }, { accounts: Account[]; active_account_id: string }]
   account_remove: [{ account_id: string; purge?: boolean }, { accounts: Account[]; active_account_id: string }]
+  account_auto_approve: [{ account_id: string; policy: "off" | "safe" | "all" }, { accounts: Account[]; active_account_id: string }]
   account_usage: [A, { account_id: string; label: string; usage: AccountUsage | null; error: string | null }]
   accounts_sync_chrome: [{}, { accounts: Account[]; active_account_id?: string; summary: ChromeSyncSummary }]
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
@@ -233,6 +248,7 @@ export type Methods = {
   email_thread: [A & { id: string }, { messages: MailMessage[] }]
   files: [A & { limit?: number }, { files: ChatFile[] }]
   download: [A & { path: string; dir?: string }, { rows: { path: string; file?: string; bytes?: number; error?: string; skipped?: string }[] }]
+  image_preview: [A & { path: string }, { data: string; mime: string; bytes: number }]
   approvals: [A, { pending: Approval[] }]
   approval_decide: [A & { id: string; decision: string; revision?: number | null; scope?: string | null }, { ok: boolean }]
   dictation_start: [A & { recording_id: string }, { starting: boolean }]

@@ -14,6 +14,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 
 from . import (__version__, accounts as account_store, audio, browsers,
                build_stamp, cli, extras, media, usage as usage_store)
@@ -44,10 +45,10 @@ FAILS_OFFLINE = 3  # poll failures in a row before going offline
 BACKOFF_MAX = 60
 DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
-METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_usage", "accounts_sync_chrome", "account_refresh", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
+METHODS = ("connect", "accounts", "account_check", "account_add", "account_remove", "account_rename", "account_auto_approve", "account_usage", "accounts_sync_chrome", "account_refresh", "login", "login_profiles", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
            "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
-           "files", "download", "approvals", "approval_decide", "dictation_start", "dictation_stop",
+           "files", "download", "image_preview", "approvals", "approval_decide", "dictation_start", "dictation_stop",
            "voice_call_start", "voice_call_stop", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
@@ -56,6 +57,53 @@ FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
 
 class BadRequest(Exception):
     pass
+
+
+def log_exception(context, exc=None):
+    """Traceback to stderr (the app's tui.log); never raises itself.
+
+    The bridge must outlive any single request, background sync, or
+    account runtime: failures are logged here and answered as protocol
+    errors instead of taking the process (and every account) down.
+    """
+    try:
+        if exc is None:
+            exc = sys.exc_info()[1]
+        print(f"muse-cli bridge: {context}: "
+              f"{type(exc).__name__ if exc else 'error'}: {exc}",
+              file=sys.stderr, flush=True)
+        if exc is not None and exc.__traceback__ is not None:
+            traceback.print_exception(type(exc), exc, exc.__traceback__,
+                                      file=sys.stderr)
+            sys.stderr.flush()
+    except Exception:
+        pass
+
+
+_hooks_installed = False
+
+
+def install_exception_hooks():
+    """Log uncaught main/thread exceptions instead of dying silently."""
+    global _hooks_installed
+    if _hooks_installed:
+        return
+    _hooks_installed = True
+    prev_sys, prev_thread = sys.excepthook, threading.excepthook
+
+    def sys_hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            return prev_sys(exc_type, exc, tb)
+        log_exception("uncaught exception", exc)
+
+    def thread_hook(args):
+        if issubclass(args.exc_type, SystemExit):
+            return
+        name = args.thread.name if args.thread else "?"
+        log_exception(f"uncaught exception in thread {name}", args.exc_value)
+
+    sys.excepthook = sys_hook
+    threading.excepthook = thread_hook
 
 
 def _stamped(result):
@@ -287,6 +335,65 @@ def normalize_approvals(d, now_ms):
     return out
 
 
+
+# --- auto-approve policy -------------------------------------------------
+# Opt-in per account (registry field auto_approve: off|safe|all, default
+# off). Unlike muse-ai-connector, which clicks "Always allow" on every
+# non-money card, this never grants a persistent scope (allow_once only)
+# and a hard never-list always asks the user, at every policy level.
+_NEVER_RE = re.compile(
+    r"purchase|\bbuy\b|pay(ment)?|charge|subscri|checkout|\border\b|billing|"
+    r"credit card|debit|transfer|wire|invoice|refund|thanh toán|mua hàng|chuyển tiền|"
+    r"\bdelete\b|\bremove\b|\berase\b|\btrash\b|\bpurge\b|\bwipe\b|destroy|"
+    r"drop table|xoá|xóa|"
+    r"send (an? )?(e-?mail|message|text|sms|dm)|\bemail\b.*\bsend\b|post (to|on)|"
+    r"publish|\binvite\b|gửi (e-?mail|tin nhắn|thư)|"
+    r"password|credential|api[_ -]?key|secret|access token|private key|mật khẩu|"
+    r"grant|revoke|permission|share .* with|make public|"
+    r"rm\s+-rf|\bsudo\b|curl[^|]*\|\s*(sh|bash)|wget[^|]*\|\s*(sh|bash)|"
+    r"chmod\s+777|\bmkfs\b|\bdd\s+if=|shutdown|reboot|killall|format (the )?disk",
+    re.I)
+_SAFE_RE = re.compile(
+    r"\bread\b|\blist\b|\bsearch\b|\bfetch\b|\bview\b|\bget\b|\bcheck\b|"
+    r"look ?up|\bbrowse\b|open (the )?(page|url|link|website)|screenshot|"
+    r"\binspect\b|summar|\bdownload\b|^GET\s|đọc|tìm kiếm|xem",
+    re.I)
+_WRITE_RE = re.compile(
+    r"\bcreate\b|\bupdate\b|\bedit\b|\bwrite\b|\bsave\b|\bupload\b|"
+    r"\brun\b|\bexecute\b|\binstall\b|\bmove\b|\brename\b|\bset\b|"
+    r"\bchange\b|\bmodify\b|\badd\b|\bclick\b|\bsubmit\b|\bbook\b|"
+    r"\bschedule\b|\bcancel\b|\bapprove\b|shell|command|terminal",
+    re.I)
+
+
+def approval_risk(row):
+    """never | safe | standard for one approval row (title/action/details)."""
+    text = "\n".join([row.get("title") or "", row.get("action") or "",
+                      row.get("summary") or ""]
+                     + [f"{d.get('label')}: {d.get('value')}"
+                        for d in row.get("details") or []])
+    if _NEVER_RE.search(text):
+        return "never"
+    if _SAFE_RE.search(text) and not _WRITE_RE.search(text):
+        return "safe"
+    return "standard"
+
+
+def auto_approve_option(row, policy):
+    """The allow_once option to auto-decide with, or None to ask the user.
+
+    safe: read-only-looking cards only. all: everything except the
+    never-list. A card offering only allow_always is never auto-decided:
+    automation must not grant a persistent scope.
+    """
+    if policy not in ("safe", "all"):
+        return None
+    risk = approval_risk(row)
+    if risk == "never" or (policy == "safe" and risk != "safe"):
+        return None
+    return next((o for o in row.get("options") or []
+                 if o.get("kind") == "allow_once"), None)
+
 _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
 
@@ -432,12 +539,35 @@ class Writer:
     def __init__(self, fh):
         self.fh = fh
         self.lock = threading.Lock()
+        self.broken = False
 
     def send(self, obj):
-        line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+        """Write one protocol line; False when it could not be written.
+
+        Never raises: a broken pipe (app gone) or an unserializable
+        result must not kill the emitting runtime/serve thread. Callers
+        that owe a response check the return and answer with an error.
+        """
+        try:
+            line = json.dumps(obj, ensure_ascii=False,
+                              separators=(",", ":"), default=str)
+        except (TypeError, ValueError) as e:
+            log_exception("could not serialize protocol line", e)
+            return False
         with self.lock:
-            self.fh.write(line + "\n")
-            self.fh.flush()
+            if self.broken:
+                return False
+            try:
+                self.fh.write(line + "\n")
+                self.fh.flush()
+            except (OSError, ValueError) as e:
+                # BrokenPipeError included: the reader is gone, serve's
+                # stdin EOF ends the process; events until then drop.
+                if not self.broken:
+                    log_exception("protocol pipe write failed", e)
+                self.broken = True
+                return False
+        return True
 
     def event(self, name, data):
         self.send({"event": name, "data": data})
@@ -581,6 +711,9 @@ class Backend:
         self.next_approvals = 0
         self.approvals_rows = []
         self.approval_failures = 0
+        self.auto_approve = (cfg or {}).get("auto_approve") or "off"
+        self.approval_history = []   # auto-approved audit trail (this run)
+        self._auto_attempted = set()
         self.dictation = None
         self.voice = None
         self.voice_gateway = VoiceGateway(self._connect_voice)
@@ -777,9 +910,54 @@ class Backend:
         return normalize_approvals(d, int(time.time() * 1000))
 
     def publish_approvals(self, rows):
+        rows = self._auto_approve(rows)
         if rows != self.approvals_rows:
             self.approvals_rows = rows
             self.emit("approvals", {"pending": rows})
+
+    def _auto_approve(self, rows):
+        """Decide eligible cards per this account's opt-in policy.
+
+        Returns the rows still needing the user. Every auto-decision is
+        logged, emitted as auto_approved, and kept in approval_history;
+        a failed decide leaves the card for the user and is not retried
+        for that approval id.
+        """
+        if self.auto_approve not in ("safe", "all") or not rows:
+            return rows
+        keep = []
+        for row in rows:
+            opt = auto_approve_option(row, self.auto_approve)
+            if opt is None or row["id"] in self._auto_attempted:
+                keep.append(row)
+                continue
+            self._auto_attempted.add(row["id"])
+            try:
+                self._decide(row, opt)
+            except Exception as e:
+                self.emit("log", {"level": "warn", "text":
+                    f"Auto-approve failed for {row.get('action') or row['id']}: {e}"})
+                keep.append(row)
+                continue
+            entry = {"id": row["id"], "action": row.get("action"),
+                     "title": row.get("title"), "risk": approval_risk(row),
+                     "policy": self.auto_approve, "at_ms": int(time.time() * 1000)}
+            self.approval_history.append(entry)
+            self.emit("auto_approved", entry)
+            self.emit("log", {"level": "info", "text":
+                f"Auto-approved {entry['action'] or entry['title']} "
+                f"({self.account_label})"})
+        return keep
+
+    def _decide(self, row, opt):
+        body = {"approval_id": row["id"], "decision": opt["kind"],
+                "notification_channel": "ui"}
+        if row.get("revision") is not None:
+            body["expected_message_revision"] = row["revision"]
+        if opt.get("scope"):
+            body["always_scope"] = opt["scope"]
+        self.gw().call_json("egress.approval.decide",
+                            path_params={"approval_id": row["id"]}, body=body)
 
     def expire_approvals(self):
         now_ms = int(time.time() * 1000)
@@ -905,7 +1083,7 @@ class Backend:
             self.drop_gw()
             try:
                 self.gw()
-            except Exception:
+            except BaseException:
                 pass
         return {"kind": "internal", "message": f"{type(e).__name__}: {e}"}
 
@@ -1021,6 +1199,9 @@ class Backend:
     def m_account_rename(self, p):
         raise BadRequest("account_rename is handled by the supervisor")
 
+    def m_account_auto_approve(self, p):
+        raise BadRequest("account_auto_approve is handled by the supervisor")
+
     def m_accounts_sync_chrome(self, p):
         raise BadRequest("accounts_sync_chrome is handled by the supervisor")
 
@@ -1067,6 +1248,7 @@ class Backend:
             "unread": self.unread_count,
             "approvals": len(self.approvals_rows),
             "thinking": bool(self.tracker.sending),
+            "auto_approve": self.auto_approve,
             "active": not self.background})
         return row
 
@@ -1392,6 +1574,38 @@ class Backend:
         directory = os.path.expanduser(directory) if directory else self.download_dir()
         return {"rows": cli.save_resources(self.gw(), [{"path": path}], directory)}
 
+    # Inline transcript previews: the TUI renders these bytes with
+    # OpenTUI's <image> (kitty graphics / sixel / unicode blocks).
+    IMAGE_PREVIEW_MAX = 8 * 1024 * 1024
+
+    def m_image_preview(self, p):
+        import base64
+        path = _str(p, "path")
+        if not (path.startswith("sandbox://") or "/media/raw/" in path):
+            raise BadRequest("'path' must be a sandbox:// path or a media URL")
+        cache = getattr(self, "_image_cache", None)
+        if cache is None:
+            cache = self._image_cache = {}
+        if path not in cache:
+            data = self.gw().download_file({"path": path})
+            if not isinstance(data, (bytes, bytearray)):
+                raise BadRequest("image download returned no bytes")
+            if len(data) > self.IMAGE_PREVIEW_MAX:
+                raise BadRequest(
+                    f"image is {len(data)} bytes; previews cap at {self.IMAGE_PREVIEW_MAX}")
+            mime = ("image/png" if data[:8] == b"\x89PNG\r\n\x1a\n"
+                    else "image/jpeg" if data[:3] == b"\xff\xd8\xff"
+                    else "image/gif" if data[:6] in (b"GIF87a", b"GIF89a")
+                    else "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+                    else None)
+            if mime is None:
+                raise BadRequest("not a PNG/JPEG/GIF/WebP image")
+            if len(cache) >= 20:
+                cache.pop(next(iter(cache)))
+            cache[path] = {"data": base64.b64encode(data).decode(),
+                           "mime": mime, "bytes": len(data)}
+        return cache[path]
+
     def m_dictation_start(self, p):
         recording_id = _str(p, "recording_id")
         if self.dictation is not None and self.dictation.running:
@@ -1532,18 +1746,24 @@ class _Runtime:
                                     "limit": 60})
                 else:
                     raise
-        except Exception:
-            pass  # state event already emitted; tick() handles reconnect
+        except BaseException as e:
+            # Prefetch is best-effort; even a stray SystemExit from deep
+            # in a helper must not take this account's worker down.
+            log_exception(f"prefetch failed for {backend.account_id}", e)
 
     def _run(self):
         backend = self.backend
         try:
             backend.gw()  # connect eagerly so every account is monitored
-        except Exception:
-            pass  # state event already emitted; tick() handles reconnect
+        except BaseException as e:
+            log_exception(f"eager connect failed for {backend.account_id}", e)
         prefetch_at = time.monotonic() + 0.5 if backend.background else None
         while not self.stop.is_set():
-            timeout = min(1.0, max(0.01, backend.next_wake() - backend.clock()))
+            try:
+                timeout = min(1.0, max(0.01, backend.next_wake() - backend.clock()))
+            except BaseException as e:
+                log_exception(f"next_wake failed for {backend.account_id}", e)
+                timeout = 1.0
             try:
                 item = self.queue.get(timeout=timeout)
             except queue.Empty:
@@ -1553,16 +1773,26 @@ class _Runtime:
                 try:
                     result, after = backend.dispatch_with_after(method, params)
                     reply.put(("ok", result, after))
-                except Exception as e:
+                except BaseException as e:
+                    # SystemExit included: helpers shared with the CLI
+                    # call sys.exit, which in this thread would silently
+                    # kill the account and hang every queued caller.
+                    if not isinstance(e, (BadRequest, AuthError, GatewayError)):
+                        log_exception(
+                            f"{method} failed for {backend.account_id}", e)
                     try:
                         error = backend.error_of(e)
-                    except Exception:
+                    except BaseException:
                         error = {"kind": "internal", "message": f"{type(e).__name__}: {e}"}
                     reply.put(("error", e, error))
             try:
                 backend.tick()
-            except Exception as e:
-                backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
+            except BaseException as e:
+                log_exception(f"poll failed for {backend.account_id}", e)
+                try:
+                    backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
+                except BaseException:
+                    pass  # a broken emit must not kill the worker
             if (prefetch_at is not None and item is None
                     and time.monotonic() >= prefetch_at
                     and backend.background and not backend.tracker.active):
@@ -1577,13 +1807,30 @@ class _Runtime:
                 break
             if item is not None:
                 exc = BadRequest(f"account '{backend.account_id}' was removed")
-                item[2].put(("error", exc, backend.error_of(exc)))
-        backend.close()
+                try:
+                    error = backend.error_of(exc)
+                except BaseException:
+                    error = {"kind": "bad_request", "message": str(exc)}
+                item[2].put(("error", exc, error))
+        try:
+            backend.close()
+        except BaseException as e:
+            log_exception(f"close failed for {backend.account_id}", e)
 
     def call(self, method, params):
         reply = queue.Queue(maxsize=1)
         self.queue.put((method, params, reply))
-        outcome = reply.get()
+        while True:
+            try:
+                outcome = reply.get(timeout=0.5)
+                break
+            except queue.Empty:
+                if not self.thread.is_alive():
+                    # Worker died without answering (should not happen
+                    # now that _run guards everything): fail this
+                    # request instead of hanging the app forever.
+                    raise RuntimeError(
+                        f"account '{self.backend.account_id}' worker stopped")
         if outcome[0] == "error":
             _tag, exc, error = outcome
             exc.error_dict = error
@@ -1638,10 +1885,19 @@ class Supervisor:
             backend.emit = tagged
             backend.tracker.emit = tagged
             self.runtimes[backend.account_id] = _Runtime(backend)
+        if not self.runtimes:
+            backend = Backend(self._tagged("default"), account_id="default")
+            backend.emit = self._tagged("default")
+            backend.tracker.emit = backend.emit
+            self.runtimes["default"] = _Runtime(backend)
         self.active_id = active_id if active_id in self.runtimes else next(iter(self.runtimes))
         self._set_focus(self.active_id)
         for runtime in self.runtimes.values():
-            runtime.start()
+            try:
+                runtime.start()
+            except BaseException as e:
+                log_exception(
+                    f"starting account {runtime.backend.account_id} failed", e)
 
     def _make_backends(self, demo, active_id):
         if demo:
@@ -1656,9 +1912,15 @@ class Supervisor:
             active = selected
         backends = []
         for acct in accounts:
-            cfg = cli.load_config(acct["id"])
-            backends.append(Backend(self._tagged(acct["id"]), cfg=cfg,
-                                    account_id=acct["id"], account_label=acct["label"]))
+            try:
+                cfg = cli.load_config(acct["id"])
+                backends.append(Backend(
+                    self._tagged(acct["id"]), cfg=cfg,
+                    account_id=acct["id"], account_label=acct["label"]))
+            except BaseException as e:
+                # One account's broken config must not stop the bridge
+                # (and every other account) from starting at all.
+                log_exception(f"loading account {acct.get('id')} failed", e)
         return backends, active
 
     def _tagged(self, account_id):
@@ -1670,7 +1932,12 @@ class Supervisor:
                     with self._lock:
                         if self.audio_owner == account_id:
                             self.audio_owner = None
-            self.emit(name, data)
+            try:
+                self.emit(name, data)
+            except BaseException as e:
+                # An event that cannot be written (broken pipe) must
+                # never kill the emitting account's worker thread.
+                log_exception(f"emit {name} failed for {account_id}", e)
         return emit
 
     def _set_focus(self, account_id):
@@ -1686,11 +1953,20 @@ class Supervisor:
         rows = []
         registry = {}
         if not self.demo:
-            accounts, _active = account_store.list_accounts(cli.CONFIG_DIR)
-            registry = {a["id"]: account_store.public_account(cli.CONFIG_DIR, a, active_id)
-                        for a in accounts}
+            try:
+                accounts, _active = account_store.list_accounts(cli.CONFIG_DIR)
+                registry = {a["id"]: account_store.public_account(
+                    cli.CONFIG_DIR, a, active_id) for a in accounts}
+            except BaseException as e:
+                log_exception("reading account registry failed", e)
         for aid, runtime in runtimes:
-            row = {**registry.get(aid, {}), **runtime.backend.account_row()}
+            try:
+                row = {**registry.get(aid, {}),
+                       **runtime.backend.account_row()}
+            except BaseException as e:
+                # One account's row must not hide every other account.
+                log_exception(f"account row failed for {aid}", e)
+                row = {"id": aid, "label": runtime.backend.account_label}
             row["active"] = aid == active_id
             rows.append(row)
         return rows
@@ -1735,6 +2011,8 @@ class Supervisor:
             return self._remove_account(params), []
         if method == "account_rename":
             return self._rename_account(params), []
+        if method == "account_auto_approve":
+            return self._set_auto_approve(params), []
         if method == "accounts_sync_chrome":
             return self._sync_chrome(params), []
         if method == "connect":
@@ -1765,19 +2043,26 @@ class Supervisor:
         # poll refreshes in the background and emits newer messages.
         fast = None
         backend = runtime.backend
-        if method == "connect":
-            fast = backend.cached_connect()
-        elif method == "open" and params.get("cached") and not params.get("refresh"):
-            sid = params.get("session_id") or None
-            if backend.tracker.active and backend.tracker.session_id == sid:
-                fast = backend.cached_open(
-                    sid, params.get("title"),
-                    params.get("limit") if isinstance(params.get("limit"), int) else 40)
-                if fast is not None:
-                    backend.next_poll = backend.clock()
+        try:
+            if method == "connect":
+                fast = backend.cached_connect()
+            elif method == "open" and params.get("cached") and not params.get("refresh"):
+                sid = params.get("session_id") or None
+                if backend.tracker.active and backend.tracker.session_id == sid:
+                    fast = backend.cached_open(
+                        sid, params.get("title"),
+                        params.get("limit") if isinstance(params.get("limit"), int) else 40)
+                    if fast is not None:
+                        backend.next_poll = backend.clock()
+        except BaseException as e:
+            # Cache is an optimization: fall through to the real call.
+            log_exception(f"cached {method} failed for {account_id}", e)
+            fast = None
         try:
             result, after = (fast, []) if fast is not None else runtime.call(method, params)
-        except Exception as e:
+        except BaseException as e:
+            if isinstance(e, KeyboardInterrupt):
+                raise
             if audio_start:
                 with self._lock:
                     if self.audio_owner == account_id:
@@ -1785,7 +2070,10 @@ class Supervisor:
             if method != "connect":
                 raise
             # One account failing to sign in must not hide the others.
-            st = runtime.backend.load_state()
+            try:
+                st = runtime.backend.load_state()
+            except BaseException:
+                st = {}
             result = _stamped(
                 {"account_id": account_id,
                  "account_label": runtime.backend.account_label,
@@ -1801,8 +2089,11 @@ class Supervisor:
                   if isinstance(data, dict) else data)
                  for name, data in after]
         if isinstance(result, dict) and method in ("connect", "login", "account_check"):
-            result = {**result, "accounts": self.account_rows(),
-                      "active_account_id": self.active_id}
+            try:
+                result = {**result, "accounts": self.account_rows(),
+                          "active_account_id": self.active_id}
+            except BaseException as e:
+                log_exception(f"attaching accounts to {method} failed", e)
         if isinstance(result, dict):
             for key in ("pending", "sessions"):
                 rows = result.get(key)
@@ -1849,15 +2140,24 @@ class Supervisor:
             if not self.auto_import or self._auto_sync_started:
                 return
             self._auto_sync_started = True
-        threading.Thread(target=self._auto_sync, daemon=True,
-                         name="muse-auto-import").start()
+        try:
+            threading.Thread(target=self._auto_sync, daemon=True,
+                             name="muse-auto-import").start()
+        except BaseException as e:
+            log_exception("starting Chrome auto-import failed", e)
 
     def _auto_sync(self):
         try:
             self._sync_chrome({})
-        except Exception as e:
-            self.emit("log", {"level": "error",
-                              "text": f"Chrome account auto-import failed: {e}"})
+        except BaseException as e:
+            # Background import (browser scan/decrypt/probe) failing
+            # must never take the bridge or any account down with it.
+            log_exception("Chrome account auto-import failed", e)
+            try:
+                self.emit("log", {"level": "error",
+                                  "text": f"Chrome account auto-import failed: {e}"})
+            except BaseException:
+                pass
 
     def _sync_chrome(self, params):
         if self.demo:
@@ -1870,15 +2170,30 @@ class Supervisor:
         # register the same profile twice. Other requests are unaffected.
         with self._sync_lock:
             summary = cli.sync_chrome_accounts(dry_run=dry_run)
+            if not isinstance(summary, dict):
+                raise RuntimeError(f"sync returned {type(summary).__name__}")
+            for key in ("imported", "updated", "skipped"):
+                if not isinstance(summary.get(key), list):
+                    summary[key] = []
             if not dry_run:
                 with self._lock:
                     for row in summary["imported"]:
-                        if row["id"] and row["id"] not in self.runtimes:
+                        row_id = row.get("id") if isinstance(row, dict) else None
+                        if not row_id or row_id in self.runtimes:
+                            continue
+                        try:
                             acct, _ = account_store.get_account(
-                                cli.CONFIG_DIR, row["id"])
+                                cli.CONFIG_DIR, row_id)
                             self._spawn_runtime(acct)
+                        except BaseException as e:
+                            # Registered but not monitored this run; the
+                            # next launch picks it up. Other imports and
+                            # the sync result itself must still land.
+                            log_exception(
+                                f"spawning imported account {row_id} failed", e)
                     for row in summary["updated"]:
-                        runtime = self.runtimes.get(row["id"])
+                        row_id = row.get("id") if isinstance(row, dict) else None
+                        runtime = self.runtimes.get(row_id)
                         if runtime is not None:
                             # Reconnect with the refreshed cookies on the
                             # account's own queue; nobody waits on it here.
@@ -1886,7 +2201,10 @@ class Supervisor:
             result = {"accounts": self.account_rows(),
                       "active_account_id": self.active_id,
                       "summary": summary, **summary}
-        self.emit("accounts_updated", result)
+        try:
+            self.emit("accounts_updated", result)
+        except BaseException as e:
+            log_exception("accounts_updated emit failed", e)
         return result
 
     def _remove_account(self, params):
@@ -1952,6 +2270,32 @@ class Supervisor:
             return {"accounts": self.account_rows(),
                     "active_account_id": self.active_id}
 
+    def _set_auto_approve(self, params):
+        account_id = params.get("account_id")
+        policy = params.get("policy")
+        if not isinstance(account_id, str) or not account_id:
+            raise BadRequest("'account_id' must be a non-empty string")
+        if policy not in account_store.AUTO_APPROVE_POLICIES:
+            raise BadRequest("'policy' must be one of "
+                             + ", ".join(account_store.AUTO_APPROVE_POLICIES))
+        with self._lock:
+            runtime = self.runtimes.get(account_id)
+            if runtime is None:
+                raise BadRequest(f"unknown account '{account_id}'")
+            if not self.demo:
+                try:
+                    account_store.set_auto_approve(
+                        cli.CONFIG_DIR, account_id, policy)
+                except account_store.AccountError as e:
+                    raise BadRequest(str(e)) from None
+            runtime.backend.auto_approve = policy
+            if runtime.backend.cfg is not None:
+                runtime.backend.cfg["auto_approve"] = policy
+            # Apply to cards already waiting, on the account's own queue.
+            runtime.enqueue("approvals", {})
+            return {"accounts": self.account_rows(),
+                    "active_account_id": self.active_id}
+
     def error_of(self, e):
         return getattr(e, "error_dict", None) or {
             "kind": "bad_request" if isinstance(e, BadRequest) else "internal",
@@ -1994,11 +2338,29 @@ def handle(backend, writer, raw):
         if not isinstance(method, str):
             raise BadRequest("a request is an object with 'id' and 'method'")
         result, after = backend.dispatch_with_after(method, req.get("params") or {})
-    except Exception as e:
-        writer.send({"id": rid, "error": backend.error_of(e)})
+    except BaseException as e:
+        # SystemExit included: CLI helpers shared with the bridge call
+        # sys.exit, and one request doing so must answer with an error,
+        # not silently kill its thread (or, on the main thread, us).
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        if not isinstance(e, (BadRequest, AuthError, GatewayError)):
+            log_exception(f"request {method} failed", e)
+        try:
+            error = backend.error_of(e)
+        except BaseException:
+            error = {"kind": "internal",
+                     "message": f"{type(e).__name__}: {e}"}
+        writer.send({"id": rid, "error": error})
         return True
-    writer.send({"id": rid, "result": result})
-    for name, data in after:
+    if not writer.send({"id": rid, "result": result}):
+        # Unserializable result (or broken pipe): still answer this id
+        # with a plain error so the app is not left waiting.
+        writer.send({"id": rid, "error": {
+            "kind": "internal",
+            "message": f"{method} result could not be sent"}})
+        return method != "shutdown"
+    for name, data in after or []:
         writer.event(name, data)
     return method != "shutdown"
 
@@ -2034,8 +2396,9 @@ def serve(backend, fd, writer, grace=2.0):
                         q.put(line.decode("utf-8", "replace"))
             if buf.strip():
                 q.put(buf.decode("utf-8", "replace"))
-        except OSError:
-            pass
+        except BaseException as e:
+            if not isinstance(e, OSError):
+                log_exception("bridge stdin reader failed", e)
         finally:
             q.put(None)
 
@@ -2043,16 +2406,24 @@ def serve(backend, fd, writer, grace=2.0):
         try:
             if not handle(backend, writer, raw):
                 stop.set()  # shutdown: its response is already written
-        except Exception:
-            pass  # handle() answers its own errors; never kill serve
+        except BaseException as e:
+            # handle() answers its own errors; this is the last net so a
+            # request thread can never take serve down with it.
+            log_exception("request worker failed", e)
         finally:
             with workers_lock:
                 workers.discard(threading.current_thread())
 
-    threading.Thread(target=reader, daemon=True).start()
+    threading.Thread(target=reader, daemon=True,
+                     name="muse-bridge-reader").start()
     try:
         while not stop.is_set():
-            timeout = min(1.0, max(0.01, backend.next_wake() - backend.clock()))
+            try:
+                timeout = min(1.0, max(0.01,
+                                       backend.next_wake() - backend.clock()))
+            except BaseException as e:
+                log_exception("next_wake failed", e)
+                timeout = 1.0
             try:
                 raw = q.get(timeout=timeout)
             except queue.Empty:
@@ -2063,11 +2434,22 @@ def serve(backend, fd, writer, grace=2.0):
                 t = threading.Thread(target=work, args=(raw,), daemon=True)
                 with workers_lock:
                     workers.add(t)
-                t.start()
+                try:
+                    t.start()
+                except BaseException as e:
+                    log_exception("starting request worker failed", e)
+                    with workers_lock:
+                        workers.discard(t)
+                    work(raw)  # answer inline rather than dropping it
             try:
                 backend.tick()
-            except Exception as e:
-                backend.emit("log", {"level": "error", "text": f"poll failed: {e}"})
+            except BaseException as e:
+                log_exception("poll failed", e)
+                try:
+                    backend.emit("log", {"level": "error",
+                                         "text": f"poll failed: {e}"})
+                except BaseException:
+                    pass
     finally:
         # Give in-flight requests a bounded chance to write their response,
         # then close regardless: a minutes-long login must not hang exit.
@@ -2079,7 +2461,10 @@ def serve(backend, fd, writer, grace=2.0):
                 break
             for t in pending:
                 t.join(timeout=max(0.01, deadline - time.monotonic()))
-        backend.close()
+        try:
+            backend.close()
+        except BaseException as e:
+            log_exception("backend close failed", e)
 
 
 def isolate_stdout():
@@ -2101,6 +2486,7 @@ def main(argv=None):
     ap.add_argument("--demo", action="store_true", help="made-up data, no network")
     args = ap.parse_args(argv)
     demo = args.demo or os.environ.get("MUSE_CLI_DEMO") == "1"
+    install_exception_hooks()
     writer = Writer(isolate_stdout())
     try:
         writer.event("ready", {**build_stamp(), "build": build_stamp(),
@@ -2108,6 +2494,12 @@ def main(argv=None):
         serve(make_backend(demo, writer.event), sys.stdin.fileno(), writer)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
+    except BaseException as e:
+        # Last resort: say why in tui.log (stderr) and to the app before
+        # exiting, instead of a bare "bridge stopped" with no trace.
+        log_exception("bridge main failed", e)
+        writer.event("log", {"level": "error",
+                             "text": f"bridge failed: {type(e).__name__}: {e}"})
     try:
         writer.fh.close()
     except OSError:

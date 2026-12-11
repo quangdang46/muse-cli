@@ -345,6 +345,122 @@ class ServeConcurrencyTest(unittest.TestCase):
             os.close(read_fd)
 
 
+class BridgeRobustnessTest(unittest.TestCase):
+    """No request/background failure may kill the bridge process."""
+
+    def run_lines(self, backend, lines):
+        buf = io.StringIO()
+        w = bridge.Writer(buf)
+        for line in lines:
+            self.assertTrue(bridge.handle(backend, w, line))
+        return [json.loads(x) for x in buf.getvalue().splitlines()]
+
+    def supervisor(self, **kw):
+        b, *_ = make()
+        events = []
+        sup = bridge.Supervisor(lambda n, d: events.append((n, d)),
+                                backends=[b], active_id="default", **kw)
+        self.addCleanup(sup.close)
+        return sup, events
+
+    def test_sync_chrome_exception_answers_error_then_ping(self):
+        sup, _events = self.supervisor()
+        with patch.object(bridge.cli, "sync_chrome_accounts",
+                          side_effect=RuntimeError("keychain exploded")):
+            out = self.run_lines(sup, [
+                '{"id": 1, "method": "accounts_sync_chrome", "params": {}}',
+                '{"id": 2, "method": "ping", "params": {}}'])
+        self.assertEqual(out[0]["id"], 1)
+        self.assertIn("keychain exploded", out[0]["error"]["message"])
+        self.assertTrue(out[1]["result"]["pong"])
+
+    def test_auto_sync_exception_does_not_kill_bridge(self):
+        sup, events = self.supervisor(auto_import=True)
+        with patch.object(bridge.cli, "sync_chrome_accounts",
+                          side_effect=SystemExit(1)):
+            sup.dispatch("connect", {"account_id": "default"})
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not any(
+                    n == "log" for n, _d in events):
+                time.sleep(0.02)
+            self.assertTrue(any(n == "log" for n, _d in events))
+            self.assertTrue(sup.dispatch("ping", {})["pong"])
+
+    def test_image_preview_failure_answers_error_then_ping(self):
+        b, gw, *_ = make()
+        gw.download_file = lambda p: (_ for _ in ()).throw(
+            RuntimeError("download died"))
+        out = self.run_lines(b, [
+            '{"id": 1, "method": "image_preview",'
+            ' "params": {"path": "sandbox://workspace/cat.png"}}',
+            '{"id": 2, "method": "ping", "params": {}}'])
+        self.assertIn("download died", out[0]["error"]["message"])
+        self.assertTrue(out[1]["result"]["pong"])
+        gw.download_file = lambda p: "not bytes"
+        out = self.run_lines(b, [
+            '{"id": 3, "method": "image_preview",'
+            ' "params": {"path": "sandbox://workspace/cat.png"}}'])
+        self.assertEqual(out[0]["error"]["kind"], "bad_request")
+
+    def test_request_thread_system_exit_answers_error_with_id(self):
+        class Stub:
+            clock = time.monotonic
+            emit = staticmethod(lambda name, data: None)
+
+            def next_wake(self):
+                return time.monotonic() + 1
+
+            def tick(self):
+                raise RuntimeError("tick died")
+
+            def close(self):
+                raise RuntimeError("close died")
+
+            def error_of(self, e):
+                raise RuntimeError("error_of died")
+
+            def dispatch_with_after(self, method, params):
+                if method == "login":
+                    raise SystemExit(1)  # CLI helper calling sys.exit
+                return {"pong": True}, []
+
+        read_fd, write_fd = os.pipe()
+        buf = io.StringIO()
+        serve_thread = threading.Thread(
+            target=bridge.serve, args=(Stub(), read_fd, bridge.Writer(buf)),
+            kwargs={"grace": 0.5}, daemon=True)
+        serve_thread.start()
+        try:
+            os.write(write_fd, b'{"id": 1, "method": "login", "params": {}}\n')
+            os.write(write_fd, b'{"id": 2, "method": "ping", "params": {}}\n')
+            os.write(write_fd, b'{"id": 3, "method": "shutdown", "params": {}}\n')
+            serve_thread.join(5)
+            self.assertFalse(serve_thread.is_alive())
+            out = {o["id"]: o for o in
+                   (json.loads(x) for x in buf.getvalue().splitlines())}
+            self.assertIn("SystemExit", out[1]["error"]["message"])
+            self.assertTrue(out[2]["result"]["pong"])
+            self.assertIn(3, out)
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+
+    def test_writer_broken_pipe_never_raises(self):
+        class Broken:
+            def write(self, _s):
+                raise BrokenPipeError("app gone")
+
+            def flush(self):
+                raise BrokenPipeError("app gone")
+
+        w = bridge.Writer(Broken())
+        self.assertFalse(w.send({"id": 1, "result": {}}))
+        self.assertFalse(w.event("log", {"text": "x"}))
+        b, *_ = make()
+        self.assertTrue(bridge.handle(
+            b, w, '{"id": 2, "method": "ping", "params": {}}'))
+
+
 class ErrorKindTest(unittest.TestCase):
     def test_problem_detail_uses_server_reason(self):
         problem = {"type": "emailMailboxNotFound", "title": "Email Mailbox Not Found",
@@ -842,6 +958,11 @@ class DemoBridgeTest(unittest.TestCase):
             rows = self.call("download", path=files[0]["path"], dir=tmp)["rows"]
             with open(rows[0]["file"], "rb") as fh:
                 self.assertTrue(fh.read().startswith(b"\x89PNG"))
+        import base64
+        preview = self.call("image_preview", path=files[0]["path"])
+        self.assertEqual(preview["mime"], "image/png")
+        self.assertTrue(base64.b64decode(preview["data"]).startswith(b"\x89PNG"))
+        self.assertEqual(preview["bytes"], len(base64.b64decode(preview["data"])))
         self.assertTrue(self.call("login")["ok"])
         self.assertEqual(self.call("shutdown"), {})
         self.assertEqual(self.p.wait(timeout=5), 0)
@@ -1362,6 +1483,58 @@ class ApprovalTest(unittest.TestCase):
                                         "expected_message_revision": 3})
         # The controller removes the row; the next poll is the server truth.
         self.assertEqual([e for e in events if e[0] == "approvals"], [])
+
+    def test_auto_approve_classification(self):
+        def row(action, options=("allow_once", "allow_always", "deny")):
+            return {"id": "x", "title": action, "action": action, "summary": "",
+                    "details": [], "revision": 1,
+                    "options": [{"kind": k} for k in options]}
+        safe = row("Read your calendar")
+        standard = row("Run a shell command: ls -la")
+        for action in ("Purchase this item", "Delete the file", "Send email to Bob",
+                       "Share the document with the team", "Run: rm -rf /tmp/x",
+                       "Use sudo to install", "Reveal the API key",
+                       "Thanh toán hoá đơn", "Xoá thư mục"):
+            r = row(action)
+            self.assertEqual(bridge.approval_risk(r), "never", action)
+            self.assertIsNone(bridge.auto_approve_option(r, "all"), action)
+        self.assertEqual(bridge.approval_risk(safe), "safe")
+        self.assertIsNotNone(bridge.auto_approve_option(safe, "safe"))
+        self.assertIsNone(bridge.auto_approve_option(standard, "safe"))
+        self.assertIsNotNone(bridge.auto_approve_option(standard, "all"))
+        self.assertIsNone(bridge.auto_approve_option(safe, "off"))
+        # Automation never grants a persistent scope.
+        always_only = row("Read your calendar", options=("allow_always", "deny"))
+        self.assertIsNone(bridge.auto_approve_option(always_only, "all"))
+
+    def test_auto_approve_decides_and_audits(self):
+        b, gw, clock, events = make()
+        b.auto_approve = "all"
+        gw.approvals = {"pending": [
+            {"approval_id": "a1", "reason": "Read mail", "message_revision": 1},
+            {"approval_id": "a2", "reason": "Purchase a subscription",
+             "message_revision": 1},
+            {"approval_id": "a3", "reason": "Run a shell command",
+             "message_revision": 1}]}
+        b.poll_approvals()
+        decide = [c[1]["approval_id"] for c in gw.calls
+                  if c[0] == "egress.approval.decide"]
+        self.assertEqual(decide, ["a1", "a3"])   # money card still asks
+        self.assertEqual([r["id"] for r in b.approvals_rows], ["a2"])
+        self.assertEqual([h["id"] for h in b.approval_history], ["a1", "a3"])
+        self.assertIn("auto_approved", names(events))
+        self.assertTrue(any("Auto-approved" in str(d) for n, d in events
+                            if n == "log"))
+
+    def test_auto_approve_off_by_default(self):
+        b, gw, clock, events = make()
+        self.assertEqual(b.auto_approve, "off")
+        gw.approvals = {"pending": [
+            {"approval_id": "a1", "reason": "Read mail", "message_revision": 1}]}
+        b.poll_approvals()
+        self.assertEqual([c for c in gw.calls
+                          if c[0] == "egress.approval.decide"], [])
+        self.assertEqual([r["id"] for r in b.approvals_rows], ["a1"])
 
     def test_poll_failure_keeps_chat_online(self):
         b, gw, clock, events = make()
