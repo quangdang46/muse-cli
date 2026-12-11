@@ -89,6 +89,18 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
       run: () => void ctl.showUsage(a.id),
     })
   })
+  s.accounts.forEach((a) => {
+    cmds.push({
+      id: `rename-account-${a.id}`, group: "Accounts", icon: "✎",
+      label: `Rename account: ${a.label}`, hint: "r in /accounts",
+      run: () => ctl.promptRenameAccount(a.id),
+    })
+    cmds.push({
+      id: `remove-account-${a.id}`, group: "Accounts", icon: "✕",
+      label: `Remove account: ${a.label}`, hint: "x in /accounts",
+      run: () => ctl.confirmRemoveAccount(a.id),
+    })
+  })
   cmds.push({ id: "add-account", group: "Accounts", label: "Add account…",
     run: () => ctl.setOverlay({ kind: "prompt", title: "Add account", placeholder: "Label, e.g. work", initial: "", action: "add_account" }) })
   for (const x of s.sessions.data ?? []) {
@@ -665,23 +677,13 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     setNotice(null)
     try { setNotice(await ctl.checkAccount(a.id)) } finally { setBusyId(null) }
   }
-  const confirmRemove = (a: Account, purge: boolean) => {
-    ctl.setOverlay({
-      kind: "confirm", danger: true,
-      title: `Remove ${a.label}?`,
-      body: purge
-        ? `This removes the account and purges its saved login, browser profile and local state. The muse.ai account itself is untouched.`
-        : `This removes the account from muse-cli but keeps its saved login on disk, so re-adding it later reconnects without signing in again.`,
-      confirm: purge ? "Remove + purge" : "Remove",
-      run: () => void ctl.removeAccount(a.id, purge),
-    })
-  }
+  const confirmRemove = (a: Account, purge: boolean) => ctl.confirmRemoveAccount(a.id, purge)
   type Action = { label: string; hint: string; run: (a: Account) => void }
   const actions: Action[] = [
     { label: "Switch to this account", hint: "s", run: (a) => { ctl.setOverlay(null); void ctl.switchAccount(a.id) } },
     { label: "Check now", hint: "c", run: (a) => { setActionsFor(null); void runCheck(a) } },
     { label: "Sign in again / Connect", hint: "l", run: (a) => void ctl.askLogin(a.id) },
-    { label: "Rename…", hint: "r", run: (a) => ctl.setOverlay({ kind: "prompt", title: `Rename ${a.label}`, placeholder: "New label", initial: a.label, action: "rename_account", target: a.id }) },
+    { label: "Rename…", hint: "r", run: (a) => ctl.promptRenameAccount(a.id) },
     { label: "Remove account…", hint: "x", run: (a) => confirmRemove(a, false) },
     { label: "Remove + purge saved login…", hint: "", run: (a) => confirmRemove(a, true) },
     { label: "Back to cards", hint: "", run: () => setActionsFor(null) },
@@ -851,13 +853,16 @@ export function Detail(props: { title: string; subtitle?: string; body: DetailBo
   )
 }
 
-const HELP: [string, [string, string][]][] = [
+export const HELP: [string, [string, string][]][] = [
   [
     "Everywhere",
     [
       ["Ctrl+K", "command palette: accounts, chats, spaces, actions"],
       ["Ctrl+1…9", "switch account (all accounts stay online)"],
-      ["/accounts", "accounts overview: usage, expiry, check/rename/remove"],
+      ["/accounts", "accounts overview: ↑↓ pick an account, x remove, r rename"],
+      ["Ctrl+K", "palette also has Remove account / Rename account per account"],
+      ["/remove-account", "remove an account (asks first); /rename-account renames"],
+      ["right-click", "that menu belongs to your terminal, not muse-cli"],
       ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
       ["Tab", "switch between the chat list and the main pane"],
       ["Ctrl+N", "new side chat"],

@@ -611,6 +611,15 @@ class LoginTest(unittest.TestCase):
         res = b.dispatch("login", {})
         self.assertEqual(res, {"ok": False, "log": "cookie export failed.\n", "account_id": "default"})
 
+    def test_login_exception_reaches_log_not_silence(self):
+        b, *_ = make()
+        def boom(browser=None, profile=None):
+            raise RuntimeError("could not open chrome for sign-in: nope")
+        b.run_login = boom
+        res = b.dispatch("login", {"browser": "dedicated"})
+        self.assertFalse(res["ok"])
+        self.assertIn("could not open chrome", res["log"])
+
     def test_success_reconnects(self):
         b, *_ = make()
         b.run_login = lambda browser=None, profile=None: print("saved 3 muse.ai cookies")

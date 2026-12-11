@@ -341,6 +341,23 @@ def login_profiles():
 LOGIN_URL = "https://muse.ai/"
 DEDICATED_TIMEOUT = 600   # seconds to finish signing in, as in the connector
 DEDICATED_POLL = 1.0
+DEDICATED_STARTUP = 30    # seconds for Chrome + DevTools to come up at all
+
+
+def _dedicated_log(message):
+    """Progress to the real stderr, bypassing the bridge's capture buffer.
+
+    The bridge captures cmd_auth_export output to return in the login
+    result, which only surfaces at the end; sign-in steps must land in
+    tui.log live so a window that never opens is diagnosable. Never log
+    cookie values.
+    """
+    try:
+        fh = sys.__stderr__ or sys.stderr
+        fh.write(f"dedicated sign-in: {message}\n")
+        fh.flush()
+    except Exception:
+        pass
 
 
 def _app_paths(app, exe):
@@ -410,17 +427,69 @@ def _valid_sess(jar, now=None):
 
 
 def _close_browser(proc):
-    if proc.poll() is not None:
-        return
-    proc.terminate()
     try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        if proc.poll() is not None:
+            return
+        proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        fh = getattr(proc, "_muse_log_fh", None)
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
+def _chrome_log_tail(profile_dir, limit=1500):
+    try:
+        with open(os.path.join(profile_dir, "chrome.log"),
+                  errors="replace") as fh:
+            tail = fh.read()[-limit:].strip()
+    except OSError:
+        return ""
+    return f" Chrome said: {tail}" if tail else ""
+
+
+def _clear_stale_singleton(profile_dir):
+    """Drop a dead Chrome's singleton lock; refuse a live one's profile.
+
+    A leftover SingletonLock from a killed window can make the next
+    launch forward to a dead endpoint and exit silently. A live lock
+    means this account's window is already open somewhere.
+    """
+    lock = os.path.join(profile_dir, "SingletonLock")
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return
+    pid = target.rsplit("-", 1)[-1]
+    if pid.isdigit():
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            pass   # dead: fall through and clear
+        except (PermissionError, OSError):
+            raise BrowserCookieError(
+                "a Chrome window for this account is already open "
+                f"(pid {pid}); sign in there, or close it and try again")
+        else:
+            raise BrowserCookieError(
+                "a Chrome window for this account is already open "
+                f"(pid {pid}); sign in there, or close it and try again")
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        try:
+            os.remove(os.path.join(profile_dir, name))
+        except OSError:
             pass
+    _dedicated_log(f"cleared stale Chrome singleton lock in {profile_dir}")
 
 
 def _cdp_ws_connect(url, timeout):
@@ -452,6 +521,16 @@ class _Cdp:
                 raise BrowserCookieError(
                     f"DevTools cookie read failed: {message['error']}")
             return message.get("result", {}).get("cookies", [])
+
+    def browser_close(self):
+        """Ask Chrome to quit (the macOS `open` launch has no pid)."""
+        try:
+            self.next_id += 1
+            self.ws.send_bytes(json.dumps(
+                {"id": self.next_id, "method": "Browser.close",
+                 "params": {}}).encode(), timeout=2)
+        except Exception:
+            pass
 
     def close(self):
         try:
@@ -491,50 +570,108 @@ def _devtools_ws_url(profile_dir):
     return f"ws://127.0.0.1:{port}{path}"
 
 
-def _launch_dedicated(name, exe, profile_dir, launch, headless=False):
+class _OpenProc:
+    """Stand-in for a macOS `open -na` launch: no pid to poll or kill."""
+
+    pid = None
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def _chrome_args(profile_dir, headless=False):
+    argv = [f"--user-data-dir={profile_dir}",
+            "--remote-debugging-port=0", "--no-first-run",
+            "--no-default-browser-check"]
+    argv.append("--headless=new" if headless else "--new-window")
+    argv.append(LOGIN_URL)
+    return argv
+
+
+def _launch_dedicated(name, exe, profile_dir, launch, headless=False,
+                      via_open=False):
     os.makedirs(profile_dir, mode=0o700, exist_ok=True)
     try:
         os.chmod(profile_dir, 0o700)
     except OSError:
         pass
+    _clear_stale_singleton(profile_dir)
     # A stale port file from an earlier window must not be mistaken for
     # this launch's DevTools endpoint.
     try:
         os.remove(os.path.join(profile_dir, "DevToolsActivePort"))
     except OSError:
         pass
-    argv = [exe, f"--user-data-dir={profile_dir}",
-            "--remote-debugging-port=0", "--no-first-run",
-            "--no-default-browser-check"]
-    if headless:
-        argv.append("--headless=new")
+    args = _chrome_args(profile_dir, headless)
+    if via_open:
+        # LaunchServices starts a genuinely new instance even when the
+        # same app is already running with the user's default profile;
+        # a direct exec can be forwarded and exit without a window.
+        app = exe.split(".app/")[0] + ".app"
+        argv = ["open", "-na", app, "--args", *args]
     else:
-        argv.append("--new-window")
-    argv.append(LOGIN_URL)
+        argv = [exe, *args]
+    _dedicated_log(f"launching {name} ({exe}) argv={argv!r}")
+    # Chrome's stderr used to go to DEVNULL, so a launch that failed
+    # (bad profile, singleton forwarding, missing display) looked like
+    # nothing happening at all. Keep it in the profile for the error.
+    log_fh = open(os.path.join(profile_dir, "chrome.log"), "ab")
     try:
-        return launch(argv, stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL)
+        os.chmod(os.path.join(profile_dir, "chrome.log"), 0o600)
+    except OSError:
+        pass
+    try:
+        proc = launch(argv, stdout=subprocess.DEVNULL, stderr=log_fh)
     except OSError as e:
+        log_fh.close()
         raise BrowserCookieError(
             f"could not open {name} for sign-in: {e}") from None
+    proc._muse_log_fh = log_fh
+    _dedicated_log(f"{name} launch pid={getattr(proc, 'pid', None)} "
+                   f"via_open={via_open}")
+    return proc
 
 
 def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
                     launch=subprocess.Popen, ws_connect=_cdp_ws_connect,
-                    sleep=time.sleep, clock=time.monotonic):
+                    sleep=time.sleep, clock=time.monotonic,
+                    startup_timeout=None):
     """Open Chrome on this account's own profile; wait for sign-in.
 
     Returns (jar, source) like read_cookies. Cookies are read over the
     DevTools protocol, so nothing is decrypted and no other profile is
     touched. The profile directory is kept (mode 0700) so the next sign-in
     reopens the same profile, already signed in.
+
+    Startup failures (Chrome exits at once, DevTools never comes up)
+    fail within seconds with Chrome's own stderr, never as ten silent
+    minutes. On macOS a direct exec that exits before DevTools appears
+    is retried once through LaunchServices (`open -na`), which starts a
+    genuinely new instance when Chrome is already running.
     """
     if timeout is None:
         timeout = float(os.environ.get("MUSE_CLI_LOGIN_TIMEOUT")
                         or DEDICATED_TIMEOUT)
+    if startup_timeout is None:
+        startup_timeout = float(
+            os.environ.get("MUSE_CLI_LOGIN_STARTUP_TIMEOUT")
+            or DEDICATED_STARTUP)
+    startup_timeout = min(startup_timeout, timeout)
     name, exe = _dedicated_browser()
+    _dedicated_log(f"browser={name} exe={exe} profile={profile_dir}")
+    via_open = False
     proc = _launch_dedicated(name, exe, profile_dir, launch)
-    deadline = clock() + timeout
+    started = clock()
+    deadline = started + timeout
     cdp = None
     try:
         while True:
@@ -543,7 +680,10 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
                 if url:
                     try:
                         cdp = _Cdp(ws_connect(url, timeout=10))
-                    except Exception:
+                        _dedicated_log(f"DevTools connected at {url}; "
+                                       "waiting for sign-in")
+                    except Exception as e:
+                        _dedicated_log(f"DevTools at {url} not ready: {e}")
                         cdp = None   # DevTools not up yet; keep polling
             if cdp is not None:
                 try:
@@ -555,13 +695,47 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
                     cdp = None   # window may be restarting; reconnect
                     jar = []
                 if _valid_sess(jar):
+                    _dedicated_log("sign-in detected; exporting cookies")
                     return jar, f"dedicated {name} profile"
-            if proc.poll() is not None:
+            exited = proc.poll()
+            if exited is not None and cdp is None:
+                # Exited before DevTools ever appeared: on macOS this is
+                # singleton forwarding into the already-running Chrome.
+                if (not via_open and sys.platform == "darwin"
+                        and ".app/" in exe):
+                    _dedicated_log(
+                        f"direct launch exited ({exited}) before DevTools; "
+                        "retrying via open -na")
+                    _close_browser(proc)
+                    via_open = True
+                    proc = _launch_dedicated(name, exe, profile_dir, launch,
+                                             via_open=True)
+                    # `open` itself exits at once; the Chrome it started
+                    # is tracked through DevTools, closed via Browser.close.
+                    _close_browser(proc)
+                    proc = _OpenProc()
+                    started = clock()
+                    continue
                 raise BrowserCookieError(
                     "the sign-in Chrome window was closed before sign-in "
-                    f"finished (browser exited with code {proc.poll()}); "
+                    f"finished (browser exited with code {exited}); "
                     "nothing was saved. If a window for this account is "
-                    "already open, close it and try again")
+                    "already open, close it and try again."
+                    + _chrome_log_tail(profile_dir))
+            if exited is not None:
+                raise BrowserCookieError(
+                    "the sign-in Chrome window was closed before sign-in "
+                    f"finished (browser exited with code {exited}); "
+                    "nothing was saved."
+                    + _chrome_log_tail(profile_dir))
+            if cdp is None and clock() - started >= startup_timeout:
+                raise BrowserCookieError(
+                    f"{name} did not open a DevTools endpoint within "
+                    f"{int(startup_timeout)}s, so no sign-in window could "
+                    "be tracked; nothing was saved. Check that Chrome "
+                    "can open a new window, close any window for this "
+                    "account, and try again."
+                    + _chrome_log_tail(profile_dir))
             if clock() >= deadline:
                 raise BrowserCookieError(
                     f"timed out after {int(timeout)}s waiting for sign-in "
@@ -570,6 +744,8 @@ def dedicated_login(profile_dir, timeout=None, poll=DEDICATED_POLL,
             sleep(poll)
     finally:
         if cdp is not None:
+            if via_open:
+                cdp.browser_close()
             cdp.close()
         _close_browser(proc)
 

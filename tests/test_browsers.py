@@ -508,6 +508,71 @@ class DedicatedLoginTest(unittest.TestCase):
             self.login(timeout=60)
         self.assertIn("closed before sign-in", str(cm.exception))
 
+    def test_no_devtools_endpoint_fails_fast_not_silent(self):
+        def launch(argv, **kw):
+            self.launched.append(argv)
+            return self.proc   # alive, but never writes DevToolsActivePort
+        with self.assertRaises(browsers.BrowserCookieError) as cm:
+            self.login(timeout=60, startup_timeout=0.05, launch=launch)
+        self.assertIn("did not open a DevTools endpoint", str(cm.exception))
+        self.assertTrue(self.proc.terminated)
+
+    def test_early_exit_reports_chrome_stderr(self):
+        self.proc = FakeProc(exited=True)
+        def launch(argv, **kw):
+            self.launched.append(argv)
+            kw["stderr"].write(b"Failed to create a ProcessSingleton\n")
+            kw["stderr"].flush()
+            return self.proc
+        with patch.object(browsers.sys, "platform", "linux"):
+            with self.assertRaises(browsers.BrowserCookieError) as cm:
+                self.login(timeout=60, launch=launch)
+        self.assertIn("exited with code 0", str(cm.exception))
+        self.assertIn("ProcessSingleton", str(cm.exception))
+
+    def test_macos_early_exit_retries_via_open(self):
+        calls = []
+        def launch(argv, **kw):
+            calls.append(argv)
+            if argv[0] == "open":
+                os.makedirs(self.profile_dir, exist_ok=True)
+                with open(os.path.join(self.profile_dir,
+                                       "DevToolsActivePort"), "w") as fh:
+                    fh.write("9222\n/devtools/browser/abc\n")
+                return FakeProc(exited=True)   # `open` returns at once
+            return FakeProc(exited=True)       # forwarded, no window
+        with patch.object(browsers.sys, "platform", "darwin"), \
+                patch.object(browsers, "_dedicated_browser", return_value=(
+                    "chrome",
+                    "/Applications/Google Chrome.app/Contents/MacOS/"
+                    "Google Chrome")):
+            jar, source = browsers.dedicated_login(
+                self.profile_dir, timeout=5, poll=0.01, launch=launch,
+                ws_connect=self.ws_connect)
+        self.assertEqual(jar[0]["value"], "sess-1")
+        self.assertEqual(calls[1][:3],
+                         ["open", "-na", "/Applications/Google Chrome.app"])
+        self.assertIn("--args", calls[1])
+        self.assertIn("Browser.close",
+                      [r["method"] for r in self.ws.requests])
+
+    def test_stale_singleton_lock_cleared_live_lock_refused(self):
+        if sys.platform == "win32":
+            self.skipTest("symlink lock is POSIX")
+        os.makedirs(self.profile_dir)
+        lock = os.path.join(self.profile_dir, "SingletonLock")
+        os.symlink("myhost-424242", lock)
+        with patch.object(browsers.os, "kill",
+                          side_effect=ProcessLookupError):
+            jar, _ = self.login()
+        self.assertEqual(jar[0]["value"], "sess-1")
+        self.assertFalse(os.path.lexists(lock))
+        os.symlink("myhost-424242", lock)
+        with patch.object(browsers.os, "kill", return_value=None):
+            with self.assertRaisesRegex(browsers.BrowserCookieError,
+                                        "already open"):
+                self.login()
+
     def test_no_chrome_is_a_clear_error(self):
         with patch.object(browsers, "_find_dedicated_browser",
                           return_value=None):

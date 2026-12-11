@@ -96,6 +96,8 @@ export type State = {
   /** The full conversation picker, shown only while it has focus. */
   sidebarPeek: boolean
   sidebarIndex: number
+  /** Account row selected in the sidebar (↑ past the first chat); null = chats. */
+  sidebarAccountIndex: number | null
   overlay: Overlay
   toasts: Toast[]
   unread: number
@@ -151,6 +153,7 @@ export function initialState(): State {
     sidebarOpen: null,
     sidebarPeek: false,
     sidebarIndex: 0,
+    sidebarAccountIndex: null,
     overlay: null,
     toasts: [],
     unread: 0,

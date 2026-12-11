@@ -735,5 +735,35 @@ class BuildParserTest(unittest.TestCase):
         self.assertTrue(expected.issubset(set(choices.keys())))
 
 
+class ChatTitleTest(unittest.TestCase):
+    def test_long_title_truncated_at_word_boundary(self):
+        title = cli.chat_title("please review this very long plan " * 10)
+        self.assertLessEqual(len(title), 120)
+        self.assertTrue(title.endswith("\u2026"))
+        self.assertNotIn("  ", title)
+
+    def test_short_and_exact_titles_unchanged(self):
+        self.assertEqual(cli.chat_title("hello"), "hello")
+        self.assertEqual(cli.chat_title("x" * 120), "x" * 120)
+
+    def test_emoji_sequence_not_split(self):
+        title = cli.chat_title("a" * 118 + "\U0001f468\u200d\U0001f469"
+                               "\u200d\U0001f467" + "b" * 50)
+        self.assertLessEqual(len(title), 120)
+        self.assertFalse(title[:-1].endswith("\u200d"))
+
+    def test_start_session_and_rename_send_truncated_title(self):
+        calls = []
+        class Gw:
+            def call_json(self, method, body=None, **kw):
+                calls.append((method, body))
+                return {"session_id": "s1"}
+        res = cli.start_session(Gw(), "word " * 60)
+        self.assertLessEqual(len(calls[-1][1]["title"]), 120)
+        self.assertEqual(res["title"], calls[-1][1]["title"])
+        cli.session_op(Gw(), "rename", "s1", "word " * 60)
+        self.assertLessEqual(len(calls[-1][1]["title"]), 120)
+
+
 if __name__ == "__main__":
     unittest.main()

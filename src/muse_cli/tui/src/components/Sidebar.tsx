@@ -16,6 +16,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const view = useS((s) => s.view)
   const focus = useS((s) => s.focus)
   const index = useS((s) => s.sidebarIndex)
+  const accountIndex = useS((s) => s.sidebarAccountIndex)
   const now = useNow()
   const loading = sessions.status === "loading" && !sessions.data
   const tick = useTick(80, loading)
@@ -67,6 +68,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
           </box>
           {accounts.map((a, i) => {
             const on = a.id === activeAccountId
+            const selected = focused && accountIndex === i
             const dot = a.connection === "online" ? theme.green
               : a.connection === "auth_needed" ? theme.yellow
               : a.connection === "offline" ? theme.red : theme.textFaint
@@ -81,12 +83,12 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
             const summary = on ? usageSummary(a.usage) : ""
             const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 6)
             return (
-              <box key={a.id} flexDirection="column" flexShrink={0} backgroundColor={on ? theme.card : undefined}>
+              <box key={a.id} flexDirection="column" flexShrink={0} backgroundColor={selected ? theme.selection : on ? theme.card : undefined}>
                 <box flexDirection="row" height={1} flexShrink={0}
                   {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
-                  onMouseDown={() => void ctl.switchAccount(a.id)}>
+                  onMouseDown={() => { ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" }); void ctl.switchAccount(a.id) }}>
                   <text width={titleInset - (picker ? 0 : 1)} flexShrink={0} selectable={false} wrapMode="none">
-                    <span fg={dot}>●</span><span>{picker ? "  " : " "}</span>
+                    <span fg={selected ? theme.metaBlue : dot}>{selected ? "›" : "●"}</span><span>{picker ? "  " : " "}</span>
                   </text>
                   <text fg={on ? theme.text : theme.textMuted} attributes={on ? TextAttributes.BOLD : 0}
                     selectable={false} wrapMode="none" maxWidth={labelWidth}>
@@ -109,6 +111,11 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
               </box>
             )
           })}
+          <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)} onMouseDown={() => ctl.openAccountsOverview()}>
+            <text fg={theme.textFaint} selectable={false} wrapMode="none">
+              {truncate("/accounts · x remove · r rename", Math.max(6, contentWidth - titleInset - 1))}
+            </text>
+          </box>
         </box>
       ) : null}
       <box flexDirection="row" paddingLeft={titleInset} paddingRight={1} paddingTop={1} height={2} flexShrink={0}>
@@ -196,7 +203,8 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
       {focused ? (
         <box flexShrink={0} paddingX={2} paddingTop={1} paddingBottom={picker ? 0 : 1} flexDirection="row" gap={2}>
           <Kbd k="↑↓" label="Move" dim />
-          <Kbd k="↵" label="Open" dim />
+          <Kbd k="↵" label={accountIndex !== null ? "Switch" : "Open"} dim />
+          {accountIndex !== null ? <><Kbd k="x" label="Remove" dim /><Kbd k="r" label="Rename" dim /></> : null}
           <Kbd k="Esc" label="Back" dim />
           {picker ? (
             <>

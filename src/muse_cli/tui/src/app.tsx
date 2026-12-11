@@ -242,6 +242,25 @@ export function App() {
     const list = s.sessions.data ?? []
     const cur = list[s.sidebarIndex]
     const move = (d: number) => store.set({ sidebarIndex: Math.max(0, Math.min(list.length - 1, s.sidebarIndex + d)) })
+    // Account rows sit above the chats: ↑ past the first chat selects them,
+    // ↓ past the last account returns to the chats. x/r act on the account.
+    const acctIdx = s.sidebarAccountIndex
+    if (acctIdx !== null && s.accounts[acctIdx]) {
+      const a = s.accounts[acctIdx]!
+      if (name === "up" || name === "k") return store.set({ sidebarAccountIndex: Math.max(0, acctIdx - 1) }), true
+      if (name === "down" || name === "j") {
+        if (acctIdx < s.accounts.length - 1) store.set({ sidebarAccountIndex: acctIdx + 1 })
+        else store.set({ sidebarAccountIndex: null, sidebarIndex: 0 })
+        return true
+      }
+      if (name === "return" || name === "space" || name === "right" || name === "l") return void ctl.switchAccount(a.id), true
+      if (name === "x" || name === "delete") return ctl.confirmRemoveAccount(a.id), true
+      if (name === "r") return ctl.promptRenameAccount(a.id), true
+      return false
+    }
+    if ((name === "up" || name === "k") && s.sidebarIndex === 0 && s.accounts.length) {
+      return store.set({ sidebarAccountIndex: s.accounts.length - 1 }), true
+    }
     if (name === "up" || name === "k") return move(-1), true
     if (name === "down" || name === "j") return move(1), true
     if (name === "home") return store.set({ sidebarIndex: 0 }), true
