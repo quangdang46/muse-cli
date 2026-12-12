@@ -3,33 +3,12 @@ import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
 import { useApp, useS, useTick } from "../context"
 import { imagePathFromPaste } from "../attach"
-import { bytes, fuzzyScore, quotePreview, truncate } from "../format"
+import { bytes, quotePreview, truncate } from "../format"
+import { slashSuggestions } from "../slash-complete"
 import { base64ToBytes, detectImageProtocol } from "../terminal-image"
 import { theme } from "../theme"
 
-export const SLASH = [
-  { cmd: "/new", args: "[title]", desc: "Start a new side chat" },
-  { cmd: "/main", args: "", desc: "Back to your main chat" },
-  { cmd: "/chats", args: "", desc: "Browse your chats" },
-  { cmd: "/rename", args: "[title]", desc: "Rename this chat" },
-  { cmd: "/feed", args: "", desc: "Your daily feed" },
-  { cmd: "/goals", args: "", desc: "Your goals" },
-  { cmd: "/ideas", args: "", desc: "Idea cards" },
-  { cmd: "/tasks", args: "", desc: "Scheduled tasks" },
-  { cmd: "/mail", args: "", desc: "Muse Mail inbox" },
-  { cmd: "/files", args: "", desc: "Files in this chat" },
-  { cmd: "/history", args: "", desc: "Load older messages" },
-  { cmd: "/account", args: "[name|number]", desc: "Switch account" },
-  { cmd: "/accounts", args: "", desc: "Accounts overview" },
-  { cmd: "/rename-account", args: "[name|number]", desc: "Rename an account" },
-  { cmd: "/remove-account", args: "[name|number]", desc: "Remove an account" },
-  { cmd: "/auto-approve", args: "[off|safe|all]", desc: "Auto-approve permissions for this account" },
-  { cmd: "/rescan", args: "", desc: "Auto-import accounts from Chrome profiles" },
-  { cmd: "/paste-image", args: "", desc: "Attach the clipboard image (Ctrl+V)" },
-  { cmd: "/attach", args: "<path>", desc: "Attach an image file" },
-  { cmd: "/help", args: "", desc: "Keys and commands" },
-  { cmd: "/quit", args: "", desc: "Leave muse-cli" },
-]
+export { SLASH } from "../slash-complete"
 
 export function recallList(inChat: string[], sent: string[]): string[] {
   const out: string[] = []
@@ -58,6 +37,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const { ctl, store } = useApp()
   // Keyed by account in App, so this instance only ever holds one account's draft.
   const accountId = useS((s) => s.activeAccountId)
+  const accounts = useS((s) => s.accounts)
   const messages = useS((s) => s.messages)
   const awaiting = useS((s) => s.awaiting)
   const dictation = useS((s) => s.dictation)
@@ -72,22 +52,19 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const [text, setText] = useState("")
   const [lines, setLines] = useState(1)
   const [pick, setPick] = useState(0)
+  const [dismissed, setDismissed] = useState<string | null>(null)
   const sent = useRef<string[]>([])
   const recall = useRef(-1)
   const width = props.width - props.inset * 2
   const surface = props.focused ? theme.card : theme.surface
 
-  const slashQuery = /^\/\S*$/.test(text) ? text : null
-  const matches = useMemo(() => {
-    if (slashQuery === null) return []
-    const q = slashQuery.slice(1)
-    return SLASH.map((c) => ({ c, s: q ? fuzzyScore(q, c.cmd.slice(1)) : 0 }))
-      .filter((x) => x.s >= 0)
-      .sort((a, b) => b.s - a.s)
-      .map((x) => x.c)
-  }, [slashQuery])
-  const menuOpen = props.focused && matches.length > 0 && !(matches.length === 1 && matches[0]!.cmd === text)
-  const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
+  // Commands first, then the chosen command's arguments (policies, account
+  // names, attach choices) so nobody has to type them from memory.
+  const matches = useMemo(() => slashSuggestions(text, accounts, accountId), [text, accounts, accountId])
+  const selected = Math.min(pick, Math.max(0, matches.length - 1))
+  const menuOpen = props.focused && dismissed !== text && matches.length > 0 &&
+    !(matches.length === 1 && matches[0]!.label === text)
+  const start = Math.max(0, Math.min(selected - 4, matches.length - 8))
   const ready = !!text.trim() || attachments.length > 0
   const busy = dictation === "starting" || dictation === "stopping"
   const mic = dictation === "recording" ? "🎙 REC Ctrl+G" : busy ? "🎙 … Ctrl+G" : props.focused ? "🎙 Ctrl+G" : "🎙"
@@ -172,12 +149,14 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     if (!t) return
     let value = t.plainText
     if (menuOpen) {
-      const c = matches[Math.min(pick, matches.length - 1)]!
-      if (c.args) {
-        setValue(c.cmd + " ")
+      const c = matches[selected]!
+      // Enter fills a suggestion that still needs more input; only a
+      // complete no-argument command runs straight away.
+      if (!c.submit) {
+        setValue(c.insert)
         return
       }
-      value = c.cmd
+      value = c.insert
     }
     if (!value.trim() && !attachments.length) return
     t.setText("")
@@ -195,6 +174,12 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       key.preventDefault()
       return
     }
+    // Esc closes the suggestion menu for this exact text; typing reopens it.
+    if (key.name === "escape" && menuOpen) {
+      setDismissed(text)
+      key.preventDefault()
+      return
+    }
     // Esc with no quote/menu unstages the last pasted image.
     if (key.name === "escape" && !menuOpen && attachments.length) {
       ctl.removeAttachment(attachments[attachments.length - 1]!.id)
@@ -203,14 +188,13 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     }
     if (menuOpen) {
       if (key.name === "up" || (key.ctrl && key.name === "p")) {
-        setPick((p) => (p - 1 + matches.length) % matches.length)
+        setPick((p) => (Math.min(p, matches.length - 1) - 1 + matches.length) % matches.length)
         key.preventDefault()
       } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
-        setPick((p) => (p + 1) % matches.length)
+        setPick((p) => (Math.min(p, matches.length - 1) + 1) % matches.length)
         key.preventDefault()
       } else if (key.name === "tab") {
-        const c = matches[Math.min(pick, matches.length - 1)]!
-        setValue(c.cmd + (c.args ? " " : ""))
+        setValue(matches[selected]!.insert)
         key.preventDefault()
       }
       return
@@ -282,20 +266,23 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
           paddingX={1}
         >
           {matches.slice(start, start + 8).map((c, i) => {
-            const on = start + i === Math.min(pick, matches.length - 1)
+            const on = start + i === selected
             return (
-              <box key={c.cmd} flexDirection="row" height={1} paddingX={1} gap={1} backgroundColor={on ? theme.selection : undefined} onMouseDown={() => setValue(c.cmd + (c.args ? " " : ""))}>
+              <box key={c.key} flexDirection="row" height={1} paddingX={1} gap={1} backgroundColor={on ? theme.selection : undefined} onMouseDown={() => setValue(c.insert)}>
                 <text selectable={false}>
-                  <span fg={on ? "#FFFFFF" : theme.link}>{c.cmd}</span>
+                  <span fg={on ? "#FFFFFF" : theme.link}>{c.label}</span>
                   <span fg={theme.textFaint}>{c.args ? ` ${c.args}` : ""}</span>
                 </text>
                 <box flexGrow={1} />
                 <text fg={on ? theme.text : theme.textMuted} selectable={false}>
-                  {truncate(c.desc, width - 25)}
+                  {truncate(c.desc, Math.max(8, width - c.label.length - (c.args?.length ?? 0) - 8))}
                 </text>
               </box>
             )
           })}
+          <box flexDirection="row" height={1} paddingX={1}>
+            <text fg={theme.textFaint} selectable={false}>↑↓ choose · Tab/Enter fill · Esc close</text>
+          </box>
         </box>
       ) : null}
       <box
