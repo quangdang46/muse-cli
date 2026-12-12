@@ -353,6 +353,51 @@ describe("Controller", () => {
     expect(help).toContain("always ask")
   })
 
+  test("auto-approve resolves every argument order, spaced and policy-word labels", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await ctl.renameAccount("work", "All Trading")
+    await ctl.switchAccount("personal")
+    const policyOf = (id: string) => store.get().accounts.find((a) => a.id === id)?.auto_approve ?? "off"
+    const run = async (cmd: string, id: string, policy: "off" | "safe" | "all") => {
+      expect(ctl.runSlash(cmd)).toBe(true)
+      await until(() => policyOf(id) === policy)
+      expect(policyOf(id)).toBe(policy)
+    }
+    // Focused account, bare and policy-only forms.
+    await run("/auto-approve all", "personal", "all")
+    await run("/auto-approve off", "personal", "off")
+    // Policy first / last, label with spaces, label containing a policy word.
+    await run("/auto-approve all All Trading", "work", "all")
+    await run("/auto-approve All Trading off", "work", "off")
+    await run("/auto-approve safe all trading", "work", "safe")
+    // By number and by id, both orders.
+    await run("/auto-approve 2 all", "work", "all")
+    await run("/auto-approve off 2", "work", "off")
+    await run("/auto-approve work safe", "work", "safe")
+    // The slash-menu hint typed literally is not an account name.
+    ctl.runSlash("/auto-approve [off|safe|all]")
+    await until(() => store.get().toasts.some((t) => t.text.startsWith("Auto-approve for ")))
+    expect(store.get().toasts.some((t) => t.text.includes("No account"))).toBe(false)
+    // Unknown account names the accounts instead of the generic toast.
+    ctl.runSlash("/auto-approve all nope")
+    await until(() => store.get().toasts.some((t) => t.text.includes('No account "nope"')))
+    expect(store.get().toasts.some((t) => t.text.includes("No account to set auto-approve on"))).toBe(false)
+  })
+
+  test("auto-approve before accounts load refreshes instead of toasting", async () => {
+    const fake = createFakeTransport({ methodDelayMs: { accounts: 30 } })
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    // No boot: the account list is still empty, as right after launch.
+    expect(store.get().accounts).toEqual([])
+    expect(ctl.runSlash("/auto-approve all")).toBe(true)
+    await until(() => store.get().accounts.find((a) => a.id === "personal")?.auto_approve === "all")
+    expect(store.get().toasts.some((t) => t.text.includes("No account"))).toBe(false)
+  })
+
   test("accounts overview: check, rename, sign-in again, remove with notices", async () => {
     const fake = createFakeTransport()
     const store = new Store()

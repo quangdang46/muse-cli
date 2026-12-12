@@ -550,10 +550,64 @@ export class Controller {
   /** Resolve a slash/palette account argument: number, id, label, or the focused account. */
   findAccount(arg?: string) {
     const rows = this.s.accounts
-    const clean = (arg ?? "").trim()
+    const clean = (arg ?? "").trim().replace(/\s+/g, " ")
     if (!clean) return rows.find((a) => a.id === this.s.activeAccountId) ?? rows[0]
-    return rows[Number(clean) - 1] ??
-      rows.find((a) => a.id === clean || a.label.toLowerCase() === clean.toLowerCase())
+    return rows.find((a) => a.id.toLowerCase() === clean.toLowerCase() ||
+        a.label.trim().replace(/\s+/g, " ").toLowerCase() === clean.toLowerCase()) ??
+      (/^\d+$/.test(clean) ? rows[Number(clean) - 1] : undefined)
+  }
+
+  /** Parse `/auto-approve [policy] [account]` in either order. The policy
+   *  is only the first or last token, never stripped from inside a label,
+   *  so labels containing off/safe/all ("All Trading") still resolve; a
+   *  split whose remainder names a real account wins. */
+  parseAutoApprove(arg: string): { policy?: "off" | "safe" | "all"; target?: Account; named?: string } {
+    const clean = arg.trim().replace(/\s+/g, " ")
+    // The slash menu shows "[off|safe|all]" as a hint; typing it literally
+    // means "no policy chosen yet", not an account named that.
+    if (!clean || /^\[?<?off\|safe\|all>?\]?$/i.test(clean)) {
+      return { target: this.findAccount("") }
+    }
+    const parts = clean.split(" ")
+    const asPolicy = (x: string) => {
+      const p = x.toLowerCase().replace(/[.,]$/, "")
+      return p === "off" || p === "safe" || p === "all" ? p : undefined
+    }
+    if (parts.length === 1) {
+      const policy = asPolicy(parts[0]!)
+      if (policy) return { policy, target: this.findAccount("") }
+      return { target: this.findAccount(clean), named: clean }
+    }
+    const first = asPolicy(parts[0]!)
+    const last = asPolicy(parts[parts.length - 1]!)
+    const firstRest = parts.slice(1).join(" ")
+    const lastRest = parts.slice(0, -1).join(" ")
+    if (first && this.findAccount(firstRest)) return { policy: first, target: this.findAccount(firstRest) }
+    if (last && this.findAccount(lastRest)) return { policy: last, target: this.findAccount(lastRest) }
+    if (first) return { policy: first, named: firstRest }
+    if (last) return { policy: last, named: lastRest }
+    return { target: this.findAccount(clean), named: clean }
+  }
+
+  /** Run /auto-approve, refreshing the account list once before giving up:
+   *  at boot or right after a switch/import the rows may not be loaded yet,
+   *  which used to toast "No account…" at a user with plenty of accounts. */
+  async autoApproveSlash(arg: string) {
+    let { policy, target, named } = this.parseAutoApprove(arg)
+    if (!target) {
+      await this.refreshAccounts()
+      ;({ policy, target, named } = this.parseAutoApprove(arg))
+    }
+    if (!target) {
+      if (!this.s.accounts.length) {
+        this.toast("No Muse accounts yet — sign in at muse.ai in a Chrome profile, then /rescan to import it", "error")
+      } else {
+        this.toast(`No account "${named ?? arg.trim()}". Accounts: ${this.s.accounts.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`, "error")
+      }
+      return
+    }
+    if (policy) void this.setAutoApprove(target.id, policy)
+    else this.toast(`Auto-approve for ${target.label}: ${target.auto_approve ?? "off"} — /auto-approve off|safe|all`)
   }
 
   promptRenameAccount(accountId: string) {
@@ -596,8 +650,16 @@ export class Controller {
     }
   }
 
-  cycleAutoApprove(accountId: string) {
-    const cur = this.s.accounts.find((a) => a.id === accountId)?.auto_approve ?? "off"
+  async cycleAutoApprove(accountId: string) {
+    // A stale palette/overview row may name an account the list has not
+    // loaded (or has just renamed); refresh once before cycling blind.
+    if (!this.s.accounts.some((a) => a.id === accountId)) await this.refreshAccounts()
+    const row = this.s.accounts.find((a) => a.id === accountId)
+    if (!row) {
+      this.toast("That account is no longer in the list — /accounts to pick one", "error")
+      return
+    }
+    const cur = row.auto_approve ?? "off"
     const next = cur === "off" ? "safe" : cur === "safe" ? "all" : "off"
     void this.setAutoApprove(accountId, next)
   }
@@ -1396,15 +1458,9 @@ export class Controller {
         else this.toast(`No account "${arg}". Accounts: ${this.s.accounts.map((a, i) => `${i + 1} ${a.label}`).join(" · ")}`)
         return true
       }
-      case "auto-approve": {
-        const parts = arg.split(/\s+/).filter(Boolean)
-        const policy = parts.find((x) => ["off", "safe", "all"].includes(x.toLowerCase()))?.toLowerCase() as "off" | "safe" | "all" | undefined
-        const target = this.findAccount(parts.filter((x) => x.toLowerCase() !== policy).join(" "))
-        if (!target) this.toast("No account to set auto-approve on")
-        else if (policy) void this.setAutoApprove(target.id, policy)
-        else this.toast(`Auto-approve for ${target.label}: ${target.auto_approve ?? "off"} — /auto-approve off|safe|all`)
+      case "auto-approve":
+        void this.autoApproveSlash(arg)
         return true
-      }
       case "rename-account": {
         const target = this.findAccount(arg)
         if (target) this.promptRenameAccount(target.id)
