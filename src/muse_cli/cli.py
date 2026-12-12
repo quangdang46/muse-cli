@@ -2463,9 +2463,9 @@ def cmd_mcp(args):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
+    ap = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]) or "muse", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version",
-                    version=f"%(prog)s {__version__}\n"
+                    version=f"muse {__version__}\n"
                             f"{build_stamp()['package_path']}")
     ap.add_argument("--account", dest="muse_account", default=None, metavar="ID",
                     help="muse.ai account to use (see `accounts list`); "

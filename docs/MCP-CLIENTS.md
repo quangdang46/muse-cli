@@ -1,6 +1,6 @@
 # Installing the muse-cli MCP server in coding agents
 
-`muse-cli mcp` runs an MCP (Model Context Protocol) server over **stdio**:
+`muse mcp` runs an MCP (Model Context Protocol) server over **stdio**:
 the coding agent launches it as a subprocess and talks JSON-RPC over its
 stdin/stdout. There is no port to open and no API key to paste — the server
 uses the muse.ai accounts already registered in muse-cli (see
@@ -46,10 +46,10 @@ accounts; it does not sign you in.
 
 ```bash
 # available in every project (recommended for account management)
-claude mcp add --scope user muse-accounts -- muse-cli mcp
+claude mcp add --scope user muse-accounts -- muse mcp
 
 # or only in the current project (writes .mcp.json in the repo root)
-claude mcp add --scope project muse-accounts -- muse-cli mcp
+claude mcp add --scope project muse-accounts -- muse mcp
 ```
 
 Everything after `--` is the server command, passed through untouched.
@@ -68,7 +68,7 @@ Claude to call the account-listing tool (see "Verify it works" below).
 ## Codex
 
 ```bash
-codex mcp add muse-accounts -- muse-cli mcp
+codex mcp add muse-accounts -- muse mcp
 codex mcp list
 ```
 
@@ -76,7 +76,7 @@ That writes to `~/.codex/config.toml`. To edit by hand instead:
 
 ```toml
 [mcp_servers.muse-accounts]
-command = "muse-cli"
+command = "muse"
 args = ["mcp"]
 # Optional, for slow first starts / long waits for a reply:
 # startup_timeout_sec = 30
@@ -98,7 +98,7 @@ project (that project only; project wins on a name clash):
 {
   "mcpServers": {
     "muse-accounts": {
-      "command": "muse-cli",
+      "command": "muse",
       "args": ["mcp"]
     }
   }
@@ -122,7 +122,7 @@ OpenCode differs from most clients: the top-level key is `mcp`, and
   "mcp": {
     "muse-accounts": {
       "type": "local",
-      "command": ["muse-cli", "mcp"],
+      "command": ["muse", "mcp"],
       "enabled": true
     }
   }
@@ -130,7 +130,7 @@ OpenCode differs from most clients: the top-level key is `mcp`, and
 ```
 
 Or run `opencode mcp add` and answer the prompts (name `muse-accounts`,
-local server, command `muse-cli mcp`). Verify with:
+local server, command `muse mcp`). Verify with:
 
 ```bash
 opencode mcp list      # ✓ muse-accounts connected
@@ -144,7 +144,7 @@ OpenCode prefixes tool names with the server name, so tools appear as
 ## Gemini CLI
 
 ```bash
-gemini mcp add --scope user muse-accounts muse-cli mcp
+gemini mcp add --scope user muse-accounts muse mcp
 gemini mcp list
 ```
 
@@ -156,7 +156,7 @@ hand-written entry in either `settings.json`:
 {
   "mcpServers": {
     "muse-accounts": {
-      "command": "muse-cli",
+      "command": "muse",
       "args": ["mcp"]
     }
   }
@@ -182,7 +182,7 @@ up is the classic reason a server never appears:
     "servers": {
       "muse-accounts": {
         "type": "stdio",
-        "command": "muse-cli",
+        "command": "muse",
         "args": ["mcp"]
       }
     }
@@ -194,7 +194,7 @@ up is the classic reason a server never appears:
   shape as Cursor's above.
 
 Easiest path: Command Palette → **MCP: Add Server** → **Command (stdio)** →
-enter `muse-cli mcp`, name it `muse-accounts`, choose Global or Workspace,
+enter `muse mcp`, name it `muse-accounts`, choose Global or Workspace,
 and accept the trust prompt. Verify in Copilot Chat (Agent mode) → **Tools**:
 the muse-accounts tools should be listed and enabled.
 
@@ -211,7 +211,7 @@ agent to the Devin CLI config files (`~/.config/devin/mcp_config.json`,
 {
   "mcpServers": {
     "muse-accounts": {
-      "command": "muse-cli",
+      "command": "muse",
       "args": ["mcp"]
     }
   }
