@@ -374,7 +374,7 @@ type Row =
   | { kind: "msg"; key: string; m: Message; cont?: boolean }
   | { kind: "pending"; key: string; p: Pending }
 
-function buildRows(messages: Message[], pending: Pending[]): Row[] {
+export function buildRows(messages: Message[], pending: Pending[]): Row[] {
   const rows: Row[] = []
   let lastDay = ""
   const push = (at: number) => {
@@ -384,27 +384,46 @@ function buildRows(messages: Message[], pending: Pending[]): Row[] {
       lastDay = label
     }
   }
-  for (const m of messages) {
+  // Pending bubbles belong where they were sent, not glued to the
+  // end: everything past the send's baseline/after_seq watermark
+  // (its echo, the reply) comes after the bubble. Several in flight
+  // keep send order. A failed bubble stays at its attempt point.
+  const ordered = pending
+    .map((p, i) => ({ p, i, at: messages.findIndex((m) => m.seq > (p.baseline ?? p.after_seq ?? Infinity)) }))
+    .sort((a, b) => (a.at < 0 ? messages.length : a.at) - (b.at < 0 ? messages.length : b.at) || a.i - b.i)
+  let next = 0
+  const flushPending = (upto: number) => {
+    while (next < ordered.length &&
+           (ordered[next]!.at < 0 ? messages.length : ordered[next]!.at) <= upto) {
+      const p = ordered[next++]!.p
+      push(p.at_ms)
+      rows.push({ kind: "pending", key: p.key, p })
+    }
+  }
+  messages.forEach((m, i) => {
+    flushPending(i)
     push(m.at_ms)
     const prev = rows[rows.length - 1]
     const cont = !!m.widget && m.role === "assistant" && prev?.kind === "msg" && prev.m.role === "assistant"
     rows.push({ kind: "msg", key: `m${m.seq}`, m, cont })
-  }
-  for (const p of pending) {
-    push(p.at_ms)
-    rows.push({ kind: "pending", key: p.key, p })
-  }
+  })
+  flushPending(messages.length)
   return rows
 }
 
 export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compact: boolean }>(function Transcript({ inset, compact }, ref) {
   const { ctl } = useApp()
   const messages = useS((s) => s.messages)
-  const pending = useS((s) => s.pending)
+  const allPending = useS((s) => s.pending)
   const draft = useS((s) => s.draft)
   const thinking = useS((s) => s.thinkingSince)
   const loading = useS((s) => s.historyLoading)
   const chat = useS((s) => s.chat)
+  const accountId = useS((s) => s.activeAccountId)
+  // Pending is global; only this account/chat's bubbles render here.
+  const pending = useMemo(() => allPending.filter((p) =>
+    (p.account_id ?? accountId) === accountId &&
+    (p.session_id ?? null) === (chat.session_id ?? null)), [allPending, accountId, chat.session_id])
   const rows = useMemo(() => buildRows(messages, pending), [messages, pending])
   // A reply names its target by id; the target may be outside the loaded page.
   // Built once per message list so the same object is passed on every render.
@@ -453,7 +472,7 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
             key={r.key}
             text={r.p.text}
             at_ms={r.p.at_ms}
-            state={r.p.failed ? "failed" : "sending"}
+            state={r.p.failed ? "failed" : r.p.sent ? undefined : "sending"}
             files={(r.p.attachments ?? []).map((a) => ({ path: `pending:${a.filename}`, kind: "image", mime: a.mime, label: a.filename, byte_len: a.bytes }))}
             onRetry={r.p.failed ? () => ctl.retry(r.p.key) : undefined}
             quote={r.p.reply_to ? quoted.get(r.p.reply_to) : null}

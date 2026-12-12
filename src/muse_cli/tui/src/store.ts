@@ -54,7 +54,24 @@ export type Overlay =
 
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
-export type Pending = { key: string; text: string; at_ms: number; failed?: boolean; reply_to?: string | null; attachments?: Attachment[] }
+export type Pending = {
+  key: string
+  text: string
+  at_ms: number
+  failed?: boolean
+  reply_to?: string | null
+  attachments?: Attachment[]
+  /** The account/chat this send belongs to; pending is global so a
+   *  switch never carries a bubble into another transcript. */
+  account_id?: string
+  session_id?: string | null
+  /** Highest message seq known when the send started. */
+  after_seq?: number
+  /** Bridge baseline once the send is confirmed; the echo/reply land after it. */
+  baseline?: number
+  /** Bridge confirmed the send; render as sent until the echo reconciles it. */
+  sent?: boolean
+}
 export type DictationState = "idle" | "starting" | "recording" | "stopping"
 
 /** A message the next send replies to; its preview text comes from `messages`. */

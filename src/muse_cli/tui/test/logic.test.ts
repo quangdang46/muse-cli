@@ -3,7 +3,9 @@ import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, chromeSyncText, countUnread } from "../src/controller"
 import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
 import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
+import { attachmentFromBytes } from "../src/attach"
 import { recallList } from "../src/components/Composer"
+import { buildRows } from "../src/components/Transcript"
 import { HELP, paletteCommands } from "../src/components/Overlays"
 import { Store, mergeMessages } from "../src/store"
 import { createFakeTransport } from "./fake"
@@ -660,6 +662,122 @@ describe("Controller", () => {
     const tail = s.messages.slice(-2)
     expect(tail.map((m) => m.role)).toEqual(["user", "assistant"])
     expect(new Set(s.messages.map((m) => m.seq)).size).toBe(s.messages.length)
+  })
+
+  // A controller on a hand-driven pipe: send responses and message
+  // events land in exactly the order each test chooses.
+  function manualSend() {
+    const p = pipe()
+    const store = new Store()
+    store.set({
+      phase: "ready", activeAccountId: "personal",
+      accounts: [{ id: "personal", label: "Personal" } as any],
+      messages: [{ seq: 10, id: "a10", role: "assistant", text: "before", at_ms: Date.now() - 1000,
+        final: true, push: false, files: [] }],
+    })
+    const ctl = new Controller(new Bridge(p.t), store)
+    const answer = (result: unknown) => {
+      const req = JSON.parse(p.sent.at(-1)!)
+      p.push({ id: req.id, result })
+    }
+    const fail = (message = "nope") => {
+      const req = JSON.parse(p.sent.at(-1)!)
+      p.push({ id: req.id, error: { kind: "gateway", message } })
+    }
+    const event = (message: any, sessionId: string | null = null, accountId = "personal") =>
+      p.push({ event: "message", data: { account_id: accountId, session_id: sessionId, message } })
+    const msg = (seq: number, role: string, text: string, extra: any = {}) => ({
+      seq, id: `${role}-${seq}`, role, text, at_ms: Date.now(), final: true, push: false, files: [], ...extra,
+    })
+    return { p, store, ctl, answer, fail, event, msg }
+  }
+
+  test("send resolve marks the bubble sent; reply before a reformatted echo keeps order, echo dedupes", async () => {
+    const { store, ctl, answer, event, msg } = manualSend()
+    const sending = ctl.send("**Hello**   world\n\nagain")
+    expect(store.get().pending[0]).toMatchObject({ account_id: "personal", session_id: null, after_seq: 10 })
+    expect(store.get().pending[0]!.sent).toBeUndefined()
+    answer({ sent: true, baseline: 10 })
+    await sending
+    // No echo yet, but the bridge confirmed: no longer "Sending…".
+    expect(store.get().pending[0]).toMatchObject({ sent: true, baseline: 10 })
+    // Before any reply lands the bubble sits after existing messages.
+    expect(buildRows(store.get().messages, store.get().pending)
+      .filter((r) => r.kind !== "day")
+      .map((r) => r.kind === "pending" ? r.p.text : r.kind === "msg" ? r.m.text : "day"))
+      .toEqual(["before", "**Hello**   world\n\nagain"])
+    event(msg(12, "assistant", "reply first"))
+    const rows = buildRows(store.get().messages, store.get().pending)
+    expect(rows.filter((r) => r.kind !== "day").map((r) => r.kind === "pending" ? r.p.text : r.kind === "msg" ? r.m.text : "day"))
+      .toEqual(["before", "**Hello**   world\n\nagain", "reply first"])
+    event(msg(11, "user", "Hello world again"))
+    expect(store.get().pending).toEqual([])
+    expect(store.get().messages.filter((m) => m.role === "user")).toHaveLength(1)
+  })
+
+  test("image-only echo before send resolves retires the bubble once", async () => {
+    const { store, ctl, answer, event, msg } = manualSend()
+    ctl.addAttachment(attachmentFromBytes(new Uint8Array([137, 80, 78, 71]), "image/png", "shot.png"))
+    const sending = ctl.sendComposer("")
+    expect(store.get().pending[0]!.attachments).toHaveLength(1)
+    event(msg(11, "user", "", { files: [{ path: "sandbox://workspace/shot.png", kind: "image", mime: "image/png" }] }))
+    expect(store.get().pending).toEqual([])
+    answer({ sent: true, baseline: 10 })
+    await sending
+    expect(store.get().pending).toEqual([])
+    expect(store.get().messages.filter((m) => m.role === "user")).toHaveLength(1)
+  })
+
+  test("several pending sends keep order and reconcile independently", async () => {
+    const { store, ctl, answer, event, msg } = manualSend()
+    const first = ctl.send("first")
+    answer({ sent: true, baseline: 10 })
+    await first
+    const second = ctl.send("second")
+    answer({ sent: true, baseline: 10 })
+    await second
+    event(msg(13, "assistant", "both replies"))
+    const rows = buildRows(store.get().messages, store.get().pending)
+    expect(rows.filter((r) => r.kind !== "day").map((r) => r.kind === "pending" ? r.p.text : r.kind === "msg" ? r.m.text : "day"))
+      .toEqual(["before", "first", "second", "both replies"])
+    event(msg(12, "user", "second"))
+    expect(store.get().pending.map((x) => x.text)).toEqual(["first"])
+    event(msg(11, "user", "first"))
+    expect(store.get().pending).toEqual([])
+  })
+
+  test("a failed send stays retryable and the retry reconciles", async () => {
+    const { store, ctl, answer, fail, event, msg } = manualSend()
+    const sending = ctl.send("retry this")
+    fail()
+    await sending
+    const failed = store.get().pending[0]!
+    expect(failed).toMatchObject({ failed: true, account_id: "personal", session_id: null })
+    ctl.retry(failed.key)
+    expect(store.get().pending).toHaveLength(1)
+    expect(store.get().pending[0]!.key).not.toBe(failed.key)
+    expect(store.get().pending[0]!.failed).toBeUndefined()
+    answer({ sent: true, baseline: 10 })
+    await until(() => store.get().pending[0]?.sent === true)
+    event(msg(11, "user", "retry this"))
+    expect(store.get().pending).toEqual([])
+  })
+
+  test("pending does not cross chats or accounts, and survives switching back", async () => {
+    const store = new Store()
+    const ctl = new Controller(new Bridge(createFakeTransport({ failFirstSend: true })), store)
+    await ctl.boot()
+    await ctl.send("only in main")
+    expect(store.get().pending[0]).toMatchObject({ failed: true, account_id: "personal", session_id: null })
+    await ctl.openChat({ session_id: "s-lisbon", title: "Trip to Lisbon" })
+    expect(store.get().pending).toHaveLength(1)
+    expect(store.get().pending.filter((x) => (x.session_id ?? null) === store.get().chat.session_id)).toEqual([])
+    await ctl.switchAccount("work")
+    expect(store.get().pending).toHaveLength(1)
+    expect(store.get().pending.filter((x) => x.account_id === store.get().activeAccountId)).toEqual([])
+    await ctl.switchAccount("personal")
+    await ctl.openChat({ session_id: null, title: "main chat" })
+    expect(store.get().pending[0]).toMatchObject({ text: "only in main", failed: true })
   })
 
   test("the reply landing ends the replying state before the bridge goes idle", async () => {
