@@ -928,6 +928,7 @@ export const HELP: [string, [string, string][]][] = [
       ["Ctrl+K", "palette also has Remove account / Rename account per account"],
       ["/remove-account", "remove an account (asks first); /rename-account renames"],
       ["/auto-approve", "off|safe|all per account (t in /accounts); money, delete, send, credentials and destructive actions always ask"],
+      ["/ + ↑↓ Tab", "slash menu completes commands and their arguments (policies, account names); Enter fills, Esc closes"],
       ["right-click", "that menu belongs to your terminal, not muse-cli"],
       ["Alt+1…7", "Chat, Feed, Goals, Ideas, Tasks, Mail, Files"],
       ["Tab", "switch between the chat list and the main pane"],

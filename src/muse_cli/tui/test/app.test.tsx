@@ -332,6 +332,33 @@ describe("App", () => {
     expect(store.get().focus).toBe("composer")
   })
 
+  test("slash arguments autocomplete: /auto-approve, arrows to all, Enter fills then runs", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    await s.mockInput.typeText("/auto-approve ")
+    const menu = await frame((x) => x.includes("Always ask before permissions"))
+    expect(menu).toContain("Auto-approve read-only actions")
+    expect(menu).toContain("Tab/Enter fill")
+    s.mockInput.pressArrow("down")
+    s.mockInput.pressArrow("down")
+    await s.renderOnce()
+    // Enter fills the suggestion instead of sending it as a message.
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("/auto-approve all") && !x.includes("Always ask"))
+    expect(fake.sent.some((r) => r.method === "account_auto_approve")).toBe(false)
+    // A space reopens the menu with account names, focused one marked.
+    await s.mockInput.typeText(" ")
+    const accounts = await frame((x) => x.includes("● focused"))
+    expect(accounts).toContain("Work")
+    s.mockInput.pressEscape()
+    await frame((x) => !x.includes("● focused"))
+    // Backspace the space, Enter now runs the completed command.
+    s.mockInput.pressBackspace()
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Auto-approve all for Personal"))
+    expect(store.get().accounts.find((a) => a.id === "personal")?.auto_approve).toBe("all")
+  })
+
   test("a narrow terminal hides the chat list", async () => {
     const { frame } = await mount(60, 24)
     const f = await frame((x) => x.includes("Message your Muse"))
