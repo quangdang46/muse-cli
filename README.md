@@ -92,6 +92,14 @@ and `muse-cli goals`, then reports back.
 
 ![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
 
+Or skip the shell entirely: `muse-cli mcp` is an MCP server over stdio, so a
+coding agent (Claude Code, Codex, Cursor, OpenCode) can manage **every**
+account for you — list accounts/chats, send messages as you, wait for
+replies, decide approvals, read usage — instead of you relaying messages
+account by account. `claude mcp add muse -- muse-cli mcp` wires it into
+Claude Code; see [docs/MCP.md](docs/MCP.md) for other clients, the tool
+list, and the safety notes (the connected agent acts as you).
+
 ## Log in once
 
 muse-cli borrows the login you already have in your browser, saves those
@@ -258,6 +266,7 @@ muse-cli accounts check                           # probe every account's sign-i
 muse-cli accounts refresh work                    # re-read work's login from its dedicated browser profile, no window
 muse-cli accounts auto-approve work safe          # opt-in: auto-approve read-only permission cards (off|safe|all; money/delete/send/destructive always ask)
 muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
+muse-cli mcp                                      # MCP server over stdio for coding agents (--demo: fake accounts; docs/MCP.md)
 muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
 muse-cli accounts import --label work < cookies.json  # import one account's cookies JSON from stdin
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)
@@ -448,6 +457,7 @@ found during reverse engineering.
 |----------|-------------|
 | [skills/muse-cli/SKILL.md](https://github.com/nikships/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
 | [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
+| [docs/MCP.md](docs/MCP.md) | MCP server: a coding agent manages every account (tools, client setup, safety) |
 | [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 457 gateway methods with paths and services |
 | `muse-cli raw --help` | Escape hatch for calling any gateway method directly |
 
@@ -467,6 +477,7 @@ muse-cli/
 assets/              README artwork (generated with Muse Image) and app screenshots
 docs/PROTOCOL.md     protocol reference for re-derivation
 docs/TUI.md          the full-screen app and its bridge protocol
+docs/MCP.md          the MCP server for coding agents
 scripts/             release version bump (used by CI), route table extractor
 site/                landing page (Firebase Hosting)
 skills/muse-cli/     agent skill
@@ -476,6 +487,7 @@ src/muse_cli/
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
+  mcp.py             MCP server over stdio (tools over the bridge supervisor)
   dictation.py       microphone capture and the Voyager ASR WebSocket
   accounts.py        account registry: several muse.ai logins side by side
   usage.py           per-account plan usage/quota via the web app server action
