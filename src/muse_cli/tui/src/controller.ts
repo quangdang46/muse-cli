@@ -3,7 +3,7 @@ import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
 import { sortTasks, usageDetail } from "./format"
 import type { Account, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, Task, TaskRun } from "./protocol"
-import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
+import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
 
@@ -52,6 +52,91 @@ export function chromeSyncText(sum: ChromeSyncSummary): string {
   return `${parts.join(", ")} account${imported + updated === 1 ? "" : "s"} from Chrome`
 }
 
+/** Text as the server echo may return it: upload/widget placeholders
+ *  stripped, markdown decoration and whitespace normalized away. */
+function normalizeEchoText(text: string): string {
+  return text
+    .replace(/[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?/g, " ")
+    .replace(/[ \t]*\[(?:image|video|audio|file|document):[^\]\s]+ [^\]]+\]/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/[*_~`#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase()
+}
+
+function echoScore(p: Pending, m: Message): number {
+  if (m.role !== "user") return -1
+  // An echo must land after everything known when the send started;
+  // otherwise an old identical message would retire a fresh bubble.
+  if (p.after_seq != null && m.seq <= p.after_seq) return -1
+  if (p.baseline != null && m.seq <= p.baseline) return -1
+  const replyKnown = !!(p.reply_to && m.reply_to)
+  if (replyKnown && p.reply_to !== m.reply_to) return -1
+  // A failed bubble only retires on a strict echo: it may genuinely
+  // never have landed, and a similar message must not hide the retry.
+  if (p.failed && (p.reply_to || null) !== (m.reply_to || null)) return -1
+  const wantFiles = p.attachments?.length ?? 0
+  const gotFiles = m.files?.length ?? 0
+  if (wantFiles && !gotFiles && !p.sent) return -1
+  if (!wantFiles && gotFiles && !p.sent) return -1
+
+  const want = normalizeEchoText(p.text)
+  const got = normalizeEchoText(m.text)
+  let score = -1
+  if (!want && wantFiles && gotFiles) score = 90
+  else if (want && want === got) score = 100
+  else if (want && got && Math.min(want.length, got.length) >= 8 &&
+           (want.includes(got) || got.includes(want))) score = 80
+  else if (p.sent && p.baseline != null) {
+    // The bridge confirmed this send and the echo is past its
+    // baseline; server-side rewriting/truncation must not strand the
+    // bubble. Guard only against echoes from well before the send.
+    if (!m.at_ms || m.at_ms >= p.at_ms - 5 * 60_000) score = 40
+  }
+  if (score < 0) return -1
+  if (replyKnown) score += 10
+  if (wantFiles && wantFiles === gotFiles) score += 10
+  return score
+}
+
+/** Drop pending bubbles whose server echo is in `messages`. Each echo
+ *  retires at most one bubble, best score first, oldest on ties, so
+ *  several sends in flight reconcile in order. */
+export function reconcilePending(pending: Pending[], messages: Message[],
+                                 accountId?: string, sessionId?: string | null,
+                                 history = false): Pending[] {
+  return reconcilePendingDetailed(pending, messages, accountId, sessionId, history).pending
+}
+
+function reconcilePendingDetailed(pending: Pending[], messages: Message[],
+                                  accountId?: string, sessionId?: string | null,
+                                  history = false): { pending: Pending[]; matchedSeqs: number[] } {
+  let out = pending
+  const matchedSeqs: number[] = []
+  const echoes = messages.filter((m) => m.role === "user").sort((a, b) => a.seq - b.seq)
+  for (const m of echoes) {
+    let best = -1, bestScore = -1
+    out.forEach((p, i) => {
+      if (accountId != null && p.account_id != null && p.account_id !== accountId) return
+      if (sessionId !== undefined && p.session_id !== undefined &&
+          (p.session_id ?? null) !== (sessionId ?? null)) return
+      // History can contain an old identical message; without a seq
+      // watermark there is no safe way to tell it from the echo.
+      if (history && !p.after_seq && p.baseline == null) return
+      const score = echoScore(p, m)
+      if (score > bestScore) { best = i; bestScore = score }
+    })
+    if (best >= 0) {
+      out = out.filter((_, i) => i !== best)
+      matchedSeqs.push(m.seq)
+    }
+  }
+  return { pending: out, matchedSeqs }
+}
+
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
@@ -64,6 +149,9 @@ export class Controller {
   private usageTimer?: ReturnType<typeof setInterval>
   private usagePending = new Set<string>()
   private syncPromise: Promise<{ sum: ChromeSyncSummary | null; error?: string }> | null = null
+  /** Echoes that already retired a bubble; history reloads must not
+   *  spend the same echo on a later pending send. */
+  private matchedEchoes = new Set<string>()
   private autoSynced = false
   /** Account management can queue behind slow gateway work in the bridge;
    *  30 s was short enough to toast "account_add took longer than 30 s"
@@ -147,13 +235,26 @@ export class Controller {
         if (d.state === "auth_needed") this.askConnect()
       }),
       b.on("message", (d) => {
+        const accountId = d.account_id ?? this.s.activeAccountId
+        // The echo retires its pending bubble wherever the user is
+        // looking now; pending is scoped, so this cannot touch a
+        // bubble belonging to another account or chat. The focused
+        // chat reconciles inside receive(), atomically with the
+        // message merge — doing it here too would retire two bubbles
+        // for one echo.
+        if (d.message.role === "user" && !(this.isFocused(d.account_id) && this.isActive(d.session_id))) {
+          this.store.set((s) => ({
+            pending: this.reconcileOnce(s.pending, [d.message], accountId, d.session_id ?? null),
+          }))
+        }
         if (!this.isFocused(d.account_id)) {
           const row = this.s.accounts.find((a) => a.id === d.account_id)
+          const replyLanded = d.message.role === "assistant" && !d.message.push && !d.message.widget
           // Prefetch into the snapshot so switching to this account
           // renders the reply immediately instead of refetching history.
           this.patchSnapshot(d.account_id!, d.session_id, (snap) => ({
             messages: mergeMessages(snap.messages ?? [], [d.message]),
-            draft: null, thinkingSince: null, awaiting: false,
+            ...(replyLanded ? { draft: null, thinkingSince: null, awaiting: false } : {}),
           }))
           if (d.message.role === "assistant" && d.message.final && !d.message.widget) {
             this.patchAccount(d.account_id!, { unread: (row?.unread ?? 0) + 1, thinking: false })
@@ -273,18 +374,25 @@ export class Controller {
     )
   }
 
+  private reconcileOnce(pending: Pending[], messages: Message[],
+                        accountId: string, sessionId: string | null, history = false): Pending[] {
+    const fresh = messages.filter((m) =>
+      m.role !== "user" || !this.matchedEchoes.has(`${accountId}:${sessionId ?? ""}:${m.seq}`))
+    const { pending: out, matchedSeqs } =
+      reconcilePendingDetailed(pending, fresh, accountId, sessionId, history)
+    for (const seq of matchedSeqs) this.matchedEchoes.add(`${accountId}:${sessionId ?? ""}:${seq}`)
+    return out
+  }
+
   private isActive(sessionId: string | null | undefined) {
     return (sessionId ?? null) === (this.s.chat.session_id ?? null)
   }
 
   private receive(m: Message) {
     this.store.set((s) => {
-      let pending = s.pending
-      if (m.role === "user") {
-        const i = pending.findIndex((p) =>
-          p.text.trim() === m.text.trim() && (p.reply_to || null) === (m.reply_to || null))
-        if (i >= 0) pending = pending.filter((_, j) => j !== i)
-      }
+      const pending = m.role === "user"
+        ? this.reconcileOnce(s.pending, [m], s.activeAccountId, s.chat.session_id ?? null)
+        : s.pending
       const replyLanded = m.role === "assistant" && !m.push && !m.widget
       const draft = s.draft && (s.draft.seq === m.seq || s.draft.id === m.id || replyLanded) ? null : s.draft
       return {
@@ -547,6 +655,7 @@ export class Controller {
       delete composerDrafts[accountId]
       return {
         composerDrafts,
+        pending: s.pending.filter((p) => p.account_id !== accountId),
         approvals: s.approvals.filter((a) => (a.account_id ?? s.activeAccountId) !== accountId),
       }
     })
@@ -578,7 +687,9 @@ export class Controller {
       connection: s.connection, connectionDetail: s.connectionDetail, vmId: s.vmId,
       identity: s.identity, chat: s.chat, sessions: s.sessions, messages: s.messages,
       draft: s.draft, thinkingSince: s.thinkingSince, awaiting: s.awaiting,
-      pending: s.pending, quote: s.quote, unread: s.unread, view: s.view,
+      // Pending is global and scoped by account/chat, not per-snapshot:
+      // a send finishing in the background must update the one list.
+      quote: s.quote, unread: s.unread, view: s.view,
       sidebarIndex: s.sidebarIndex, sidebarAccountIndex: s.sidebarAccountIndex, feed: s.feed, goals: s.goals, ideas: s.ideas,
       tasks: s.tasks, mail: s.mail, mailThread: s.mailThread, files: s.files,
       selected: s.selected,
@@ -608,6 +719,7 @@ export class Controller {
       }),
       accounts: this.s.accounts.map((a) => ({ ...a, active: a.id === accountId })),
       activeAccountId: accountId, overlay: null, sidebarPeek: false,
+      pending: this.s.pending,
       // Snapshot renders instantly; first visit shows the skeleton
       // instead of a blank transcript while history loads. Either way
       // the sidebar/composer stay interactive (phase stays ready).
@@ -823,7 +935,13 @@ export class Controller {
       chat,
       historyLoading: !same,
       messages: same ? this.s.messages : [],
-      ...(same ? {} : { draft: null, thinkingSince: null, awaiting: false, pending: [], quote: null }),
+      // Pending survives chat switches; Transcript only renders the
+      // bubbles scoped to the open account/chat.
+      ...(same ? {} : {
+        draft: null, thinkingSince: null, quote: null,
+        awaiting: this.s.pending.some((p) => !p.failed && p.account_id === accountId &&
+          (p.session_id ?? null) === (chat.session_id ?? null)),
+      }),
       files: { status: "idle" },
       view,
       focus: view === "chat" ? "composer" : "list",
@@ -836,7 +954,16 @@ export class Controller {
       })
       if (accountId !== this.s.activeAccountId) return
       if ((this.s.chat.session_id ?? null) !== (res.chat.session_id ?? null)) return
-      this.store.set((s) => ({ chat: res.chat, messages: mergeMessages(s.messages, res.messages), historyLoading: false }))
+      this.store.set((s) => {
+        // An echo that landed while we were elsewhere retires its bubble.
+        const pending = this.reconcileOnce(s.pending, res.messages, accountId, res.chat.session_id ?? null, true)
+        const messages = mergeMessages(s.messages, res.messages)
+        const awaiting = pending.some((p) => !p.failed && p.account_id === accountId &&
+          (p.session_id ?? null) === (res.chat.session_id ?? null) &&
+          !(p.baseline != null && messages.some((m) => m.role === "assistant" &&
+            !m.push && !m.widget && m.seq > p.baseline!)))
+        return { chat: res.chat, messages, pending, awaiting, historyLoading: false }
+      })
       const idx = (this.s.sessions.data ?? []).findIndex((x) => (x.session_id ?? null) === (res.chat.session_id ?? null))
       if (idx >= 0) this.store.set({ sidebarIndex: idx })
       if (!opts.quiet) this.markSeen(res.chat.session_id)
@@ -1004,37 +1131,73 @@ export class Controller {
     return true
   }
 
-  private async sendMessage(raw: string, replyTo: string | null, fromComposer: boolean) {
+  private async sendMessage(raw: string, replyTo: string | null, fromComposer: boolean,
+                            opts: { staged?: Attachment[]; bypassSlash?: boolean } = {}) {
     const text = raw.replace(/\s+$/, "")
-    const staged = fromComposer ? this.attachments() : []
+    const staged = opts.staged ?? (fromComposer ? this.attachments() : [])
     if (!text.trim() && !staged.length) return
-    if (text.startsWith("/") && this.runSlash(text)) return
+    if (!opts.bypassSlash && text.startsWith("/") && this.runSlash(text)) return
+    const accountId = this.s.activeAccountId
+    const sessionId = this.s.chat.session_id ?? null
+    // No watermark while history is still loading: 0 would pin the
+    // bubble above messages that predate the send. The bridge
+    // baseline replaces it on resolve either way.
+    const afterSeq = this.s.historyLoading
+      ? undefined
+      : this.s.messages.reduce((max, m) => Math.max(max, m.seq || 0), 0)
     const key = `p${Date.now()}${Math.random()}`
+    const atMs = Date.now()
     this.store.set((s) => ({
       ...(fromComposer ? { quote: null } : {}),
-      pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo, attachments: staged }],
+      pending: [...s.pending, {
+        key, text, at_ms: atMs, reply_to: replyTo, attachments: staged,
+        account_id: accountId, session_id: sessionId, after_seq: afterSeq,
+      }],
       ...(fromComposer && staged.length
-        ? { composerAttachments: { ...s.composerAttachments, [s.activeAccountId]: [] } }
+        ? { composerAttachments: { ...s.composerAttachments, [accountId]: [] } }
         : {}),
-      thinkingSince: Date.now(),
+      thinkingSince: atMs,
       awaiting: true,
     }))
+    const stillHere = () => this.s.activeAccountId === accountId &&
+      (this.s.chat.session_id ?? null) === sessionId
     try {
-      await this.request("send", {
+      const res = await this.bridge.request("send", {
+        account_id: accountId,
         text,
         ...(replyTo ? { in_reply_to: replyTo } : {}),
         ...(staged.length
           ? { attachments: staged.map((a) => ({ filename: a.filename, mime_type: a.mime, data_base64: a.dataBase64 })) }
           : {}),
       }, staged.length ? 180_000 : undefined)
-    } catch (e) {
+      // The bridge confirmed the send: stop saying "Sending…" now,
+      // without waiting for the echo. Keep the bubble (marked sent,
+      // ordered by baseline) until the echo reconciles it, unless
+      // that echo is already in the known transcript.
+      const baseline = typeof res?.baseline === "number" ? res.baseline : afterSeq
+      const known = stillHere() ? this.s.messages
+        : this.snapshots.get(accountId)?.chat?.session_id === sessionId
+          ? this.snapshots.get(accountId)?.messages ?? []
+          : []
       this.store.set((s) => ({
-        pending: s.pending.map((p) => (p.key === key ? { ...p, failed: true } : p)),
-        thinkingSince: null,
-        awaiting: false,
+        pending: this.reconcileOnce(
+          s.pending.map((p) => (p.key === key ? { ...p, sent: true, failed: false, baseline } : p)),
+          known, accountId, sessionId, true),
       }))
-      if (e instanceof BridgeError && e.kind === "auth") this.askConnect()
-      else if (e instanceof BridgeError && e.kind === "not_found") {
+    } catch (e) {
+      this.store.set((s) => {
+        const pending = s.pending.map((p) => (p.key === key ? { ...p, failed: true, sent: false } : p))
+        const othersWaiting = pending.some((p) => p.key !== key && !p.failed &&
+          p.account_id === accountId && (p.session_id ?? null) === sessionId)
+        return {
+          pending,
+          ...(stillHere() && !othersWaiting ? { thinkingSince: null, awaiting: false } : {}),
+        }
+      })
+      if (e instanceof BridgeError && e.kind === "auth") {
+        if (stillHere()) this.askConnect(accountId)
+        else this.toast(`${this.accountLabel(accountId)}: sign-in expired`, "error")
+      } else if (e instanceof BridgeError && e.kind === "not_found" && stillHere()) {
         this.toast("This chat was deleted. Back to your main chat.", "error")
         await this.openChat({ session_id: null, title: "main chat" })
       } else this.toast(`Not sent: ${errText(e)}`, "error")
@@ -1151,15 +1314,14 @@ export class Controller {
 
   retry(key: string) {
     const p = this.s.pending.find((x) => x.key === key)
-    if (!p) return
-    this.store.set((s) => ({
-      pending: s.pending.filter((x) => x.key !== key),
-      ...(p.attachments?.length
-        ? { composerAttachments: { ...s.composerAttachments, [s.activeAccountId]: p.attachments } }
-        : {}),
-    }))
-    if (p.attachments?.length) void this.sendMessage(p.text, p.reply_to ?? null, true)
-    else this.send(p.text, p.reply_to ?? null)
+    if (!p?.failed) return
+    // The bubble is only clickable in its own account/chat; never
+    // resend it into whichever transcript happens to be open.
+    if ((p.account_id ?? this.s.activeAccountId) !== this.s.activeAccountId ||
+        (p.session_id ?? null) !== (this.s.chat.session_id ?? null)) return
+    this.store.set((s) => ({ pending: s.pending.filter((x) => x.key !== key) }))
+    void this.sendMessage(p.text, p.reply_to ?? null, false,
+      { staged: p.attachments ?? [], bypassSlash: true })
   }
 
   /** Open the message picker to quote one message with the next reply. */

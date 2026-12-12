@@ -525,6 +525,31 @@ describe("App", () => {
       .toEqual({ account_id: "personal", text: "back to composing", in_reply_to: "assistant-13" })
   })
 
+  test("a sent bubble renders before the reply without Sending, other scopes stay hidden", async () => {
+    const { frame, store } = await mount(120, 36)
+    await frame((x) => x.includes("Message your Muse"))
+    const now = Date.now()
+    store.set({
+      messages: [
+        { seq: 20, id: "u20", role: "user", text: "earlier", at_ms: now - 3000, final: true, push: false, files: [] },
+        { seq: 22, id: "a22", role: "assistant", text: "the reply", at_ms: now - 1000, final: true, push: false, files: [] },
+      ],
+      pending: [
+        { key: "sent1", text: "confirmed send", at_ms: now - 2000, account_id: "personal",
+          session_id: null, after_seq: 20, baseline: 20, sent: true },
+        { key: "other1", text: "other account bubble", at_ms: now - 2000, account_id: "work",
+          session_id: null, after_seq: 20 },
+        { key: "other2", text: "other chat bubble", at_ms: now - 2000, account_id: "personal",
+          session_id: "s-lisbon", after_seq: 20 },
+      ],
+    })
+    const f = await frame((x) => x.includes("confirmed send") && x.includes("the reply"))
+    expect(f.indexOf("confirmed send")).toBeLessThan(f.indexOf("the reply"))
+    expect(f).not.toContain("Sending…")
+    expect(f).not.toContain("other account bubble")
+    expect(f).not.toContain("other chat bubble")
+  })
+
   test("an echo with the same text but a different quote leaves the failed send", async () => {
     const { ctl, frame, store } = await mount(120, 36, { failFirstSend: true })
     await ctl.send("same text", "assistant-11")
