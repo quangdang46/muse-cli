@@ -20,6 +20,11 @@ export type AccountUsage = {
   checked_at?: number | null
 }
 
+/** What one account's agent is doing right now (bridge-derived). */
+export type AccountActivity =
+  | "working" | "tool" | "browser" | "approval"
+  | "idle" | "offline" | "auth" | "connecting"
+
 export type Account = {
   id: string
   label: string
@@ -39,6 +44,16 @@ export type Account = {
   unread?: number
   approvals?: number
   thinking?: boolean
+  /** Agent is mid-turn (thinking/tool/browser, or blocked on approval). */
+  working?: boolean
+  /** Epoch ms when the current stretch of work began; null when idle. */
+  working_since?: number | null
+  /** Epoch ms of the last sign of life from this account. */
+  last_activity_at?: number | null
+  activity?: AccountActivity
+  /** Bridge's own words for the activity, e.g. "running tool". */
+  activity_label?: string
+  pending_approvals?: number
   active?: boolean
   auto_approve?: "off" | "safe" | "all"
   usage?: AccountUsage | null
@@ -200,6 +215,20 @@ export type Events = {
   idle: { account_id?: string; session_id: string | null; replied: boolean }
   unread: { account_id?: string; [key: string]: unknown }
   approvals: { account_id?: string; pending: Approval[] }
+  /** Authoritative per-account working/status snapshot from the bridge. */
+  account_status: {
+    account_id: string
+    connection?: ConnectionState
+    thinking?: boolean
+    working?: boolean
+    working_since?: number | null
+    last_activity_at?: number | null
+    activity?: AccountActivity
+    activity_label?: string
+    approvals?: number
+    pending_approvals?: number
+    unread?: number
+  }
   auto_approved: { account_id?: string; id: string; action?: string; title?: string; risk?: string; policy?: string }
   dictation: { account_id?: string; recording_id: string } & (
     | { state: "installing" }

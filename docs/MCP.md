@@ -56,8 +56,8 @@ Chat arguments accept a `session_id` from `muse_chats`, a chat title, or
 
 | Tool | What it does |
 |---|---|
-| `muse_status` | Every account at a glance: connection, thinking, unread, approvals waiting, usage %. The monitoring call. |
-| `muse_accounts` | All accounts with id, label, identity, sign-in status, auto-approve policy. |
+| `muse_status` | Every account at a glance: connection, working/thinking (with `working_since`), `activity`/`activity_label`, `last_activity_at`, unread, approvals waiting, usage %, plus working/approval/idle totals. The monitoring call. |
+| `muse_accounts` | All accounts with id, label, identity, sign-in status, working/activity, pending approvals, auto-approve policy and the same totals. |
 | `muse_sync_chrome` | Auto-import muse.ai logins from Chrome-family profiles (`dry_run` to preview). |
 | `muse_chats` | One account's chats: session_id, title, pinned/archived, unread. |
 | `muse_history` | Recent messages of a chat, with `seq` for `muse_wait_reply`. |
@@ -68,6 +68,18 @@ Chat arguments accept a `session_id` from `muse_chats`, a chat title, or
 | `muse_approval_decide` | `approve` / `deny` one approval (least-privilege option first: one-time allow beats a permanent scope). |
 | `muse_usage` | Plan usage/quota per account (percent used, `null` = unlimited, reset time). |
 
+Account rows in `muse_status`/`muse_accounts` carry the bridge's
+working/status fields: `working` (bool; `thinking` is its alias),
+`working_since` and `last_activity_at` (epoch ms, null when none),
+`activity` (`working`, `tool`, `browser`, `approval`, `idle`, `offline`,
+`auth` or `connecting`), `activity_label`, `pending_approvals` (alias
+`approvals`) and `unread`. `totals` adds `working`, `approval_accounts`
+(accounts with a waiting approval; `approvals` is the total card count)
+and `idle`, keeping `thinking` for compatibility. The text summary leads
+with a totals line (`1 working · 1 approval · 1 idle`) and each account
+line shows its activity label plus how long it has been working, e.g.
+`Research (research): online, working 2m, unread 0, approvals 0`.
+
 Requests run concurrently — a `muse_send` waiting minutes for a reply does
 not block `muse_status` — while work for one account still serializes on
 that account's runtime, exactly like the full-screen app. Sends keep the
@@ -75,7 +87,8 @@ bridge's reconnect/retry with duplicate protection.
 
 A typical delegation loop for the coding agent:
 
-1. `muse_status` — who is online, thinking, or blocked on an approval.
+1. `muse_status` — who is online, working (and for how long), idle, or
+   blocked on an approval.
 2. `muse_send` with `wait_reply_seconds: 180` per account that needs work.
 3. `muse_approvals` + `muse_approval_decide` when a reply stalls.
 4. `muse_history` to catch up on anything it did not send itself.

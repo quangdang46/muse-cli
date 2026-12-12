@@ -2,6 +2,7 @@ import { TextAttributes, type BoxRenderable, type InputRenderable, type ScrollBo
 import { useKeyboard, useRenderer } from "@opentui/react"
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { copyText } from "../clipboard"
+import { accountActivity, accountStatusLabel, accountsStatusSummary, isWorkingKind, pendingApprovals } from "../account-status"
 import { approvalExpired, sameApprovalOption, type Controller } from "../controller"
 import { useApp, useDims, useNow, useRenderBlock, useS, useSyntaxStyle, useTick } from "../context"
 import type { Account, Approval, ApprovalOption } from "../protocol"
@@ -773,9 +774,11 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
   const w = modalWidth(84, dims)
   const inner = w - 6
   const cardRows = 6
-  const maxCards = Math.max(1, Math.floor((dims.height - 12) / cardRows))
+  const maxCards = Math.max(1, Math.floor((dims.height - 13) / cardRows))
   const { start, view } = windowOf(accounts, sel, maxCards)
-  const now = Date.now()
+  // Durations on the cards tick while the overview is open.
+  const now = useNow(15_000)
+  const fleetSummary = accountsStatusSummary(accounts)
 
   const card = (a: Account, i: number) => {
     const on = i === sel
@@ -788,10 +791,15 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
     const quota = pct === null ? "unlimited" : pct === undefined ? "" : `${Math.round(pct)}% used`
     const reset = a.usage?.resets_at ? `resets ${new Date(a.usage.resets_at * 1000).toLocaleDateString([], { month: "short", day: "numeric" })}` : ""
     const expiry = cookieExpiry(a, now)
+    const kind = accountActivity(a)
+    const dotColor = kind === "idle" ? theme.green
+      : isWorkingKind(kind) || kind === "auth" ? theme.yellow
+      : kind === "approval" || kind === "offline" ? theme.red : theme.textFaint
+    const pending = pendingApprovals(a)
     const activity = [
-      a.thinking ? "thinking…" : "idle",
+      accountStatusLabel(a, now),
       `${a.unread ?? 0} unread`,
-      a.approvals ? `${a.approvals} approval${a.approvals > 1 ? "s" : ""}` : "no approvals",
+      pending ? `${pending} approval${pending > 1 ? "s" : ""}` : "no approvals",
       `used ${whenAgo(a.last_used_at, now)}`,
       `checked ${whenAgo(a.last_checked_at, now)}`,
       `auto-approve ${a.auto_approve ?? "off"}`,
@@ -803,7 +811,7 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
         backgroundColor={on ? theme.selection : theme.surface}
         onMouseDown={() => setIdx(i)}>
         <box flexDirection="row" height={1}>
-          <text fg={PILL_COLOR[pill.level]} flexShrink={0}>{"● "}</text>
+          <text fg={dotColor} flexShrink={0}>{"● "}</text>
           <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode="none">
             {truncate(title, Math.max(8, inner - width(pill.label) - 6))}
           </text>
@@ -814,7 +822,14 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
           <text fg={meterColor} flexShrink={0}>{meterBar(pct)}</text>
           <text fg={theme.textSoft} wrapMode="none">{truncate(`  ${[quota, plan, reset].filter(Boolean).join(" · ")}`, Math.max(8, inner - 20))}</text>
         </box>
-        <text fg={theme.textMuted} wrapMode="none" height={1}>{truncate(activity, inner)}</text>
+        <box flexDirection="row" height={1}>
+          <text fg={dotColor === theme.green ? theme.textMuted : dotColor}
+            attributes={kind === "approval" || isWorkingKind(kind) ? TextAttributes.BOLD : 0}
+            wrapMode="none" flexShrink={0}>{accountStatusLabel(a, now)}</text>
+          <text fg={theme.textMuted} wrapMode="none">
+            {truncate(activity.slice(accountStatusLabel(a, now).length), Math.max(0, inner - width(accountStatusLabel(a, now))))}
+          </text>
+        </box>
         <box flexDirection="row" height={1}>
           <text fg={PILL_COLOR[expiry.level]} attributes={expiry.level === "warn" || expiry.level === "crit" ? TextAttributes.BOLD : 0} wrapMode="none">
             {truncate(expiry.text, Math.max(8, inner - 34))}
@@ -838,6 +853,13 @@ export function AccountsOverview(props: { index?: number; notice?: AccountNotice
 
   return (
     <Modal width={84} title="Accounts overview" top={2}>
+      {fleetSummary ? (
+        <text fg={accounts.some((a) => accountActivity(a) === "approval") ? theme.red
+            : accounts.some((a) => isWorkingKind(accountActivity(a))) ? theme.yellow : theme.textMuted}
+          attributes={TextAttributes.BOLD} wrapMode="none" height={1} marginBottom={1}>
+          {truncate(fleetSummary, inner)}
+        </text>
+      ) : null}
       {notice ? (
         <box border={["left"]} borderColor={notice.level === "ok" ? theme.green : theme.red}
           backgroundColor={theme.raised} paddingX={1} marginBottom={1}>

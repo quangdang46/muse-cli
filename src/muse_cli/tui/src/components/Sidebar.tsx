@@ -1,8 +1,9 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useEffect, useRef, useState } from "react"
-import { useApp, useNow, useS, useTick } from "../context"
+import { accountActivity, accountStatusCompact, accountStatusLabel, accountsStatusSummary, isWorkingKind } from "../account-status"
+import { useApp, useDims, useNow, useS, useTick } from "../context"
 import { ago, truncate, truncateTitle, usageBadge, usageLevel, usageSummary, width } from "../format"
-import { theme } from "../theme"
+import { mix, theme } from "../theme"
 import { Kbd, spinner } from "./common"
 
 export const SIDEBAR_WIDTH = 32
@@ -21,11 +22,20 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const bridgePath = useS((s) => s.bridgePath)
   const [hoverAction, setHoverAction] = useState<string | null>(null)
   const syncBusy = useS((st) => st.syncBusy)
-  const now = useNow()
+  // Working durations tick here only — the rest of the app does not
+  // re-render for a sidebar clock. The blink tick runs only while some
+  // account is actually working.
+  const now = useNow(15_000)
+  const anyWorking = accounts.some((a) => isWorkingKind(accountActivity(a)))
+  const blink = useTick(700, anyWorking)
   const loading = sessions.status === "loading" && !sessions.data
   const tick = useTick(80, loading)
   const scroll = useRef<ScrollBoxRenderable>(null)
   const focused = focus === "sidebar"
+  const dims = useDims()
+  // Short terminals: the status lines stay, the hint/version footer go,
+  // so the chat list keeps its rows.
+  const short = dims.height > 0 && dims.height <= 28
   const list = sessions.data ?? []
   const contentWidth = columns - (picker ? 2 : 1)
   const rows = list.map((s) => {
@@ -42,6 +52,12 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
   const unreadWidth = unreadLabel.length
   const metadataGap = picker ? 3 : 0
   const titleInset = picker ? 4 : 3
+  // Fleet summary under Accounts; when the full counts don't fit, the
+  // idle/connecting tail drops instead of truncating mid-count.
+  const fleetFull = accountsStatusSummary(accounts)
+  const fleetAvail = Math.max(6, contentWidth - titleInset - 1)
+  const fleetSummary = width(fleetFull) <= fleetAvail ? fleetFull
+    : accountsStatusSummary(accounts, { short: true }) || fleetFull
   const titleWidths = rows.map(({ unread }) => contentWidth - titleInset - (picker ? 3 + unreadWidth + metadataGap + dateWidth : unread ? 4 + width(unread) : 2))
   const titles = rows.map(({ title }, i) => truncate(title, titleWidths[i]!))
   const labels = new Map<string, number>()
@@ -73,22 +89,44 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
               <text fg={theme.link} selectable={false}>+ Add</text>
             </box>
           </box>
+          {fleetSummary ? (
+            <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset} paddingRight={1}
+              onMouseDown={() => ctl.openAccountsOverview()}>
+              <text fg={accounts.some((a) => accountActivity(a) === "approval") ? theme.red
+                  : anyWorking ? theme.yellow : theme.textMuted}
+                selectable={false} wrapMode="none">
+                {truncate(fleetSummary, fleetAvail)}
+              </text>
+            </box>
+          ) : null}
           {accounts.map((a, i) => {
             const on = a.id === activeAccountId
             const selected = focused && accountIndex === i
-            const dot = a.connection === "online" ? theme.green
-              : a.connection === "auth_needed" ? theme.yellow
-              : a.connection === "offline" ? theme.red : theme.textFaint
-            const badges = [
-              a.thinking ? "…" : "",
-              a.approvals ? `⚠${a.approvals}` : "",
-              a.unread ? String(a.unread > 99 ? "99+" : a.unread) : "",
-            ].filter(Boolean).join(" ")
+            const kind = accountActivity(a)
+            // Green idle, gently blinking yellow while working, red for
+            // approval/offline, steady yellow when sign-in is needed.
+            const dot = kind === "idle" ? theme.green
+              : isWorkingKind(kind) ? (blink % 2 ? mix(theme.yellow, theme.bg, 0.55) : theme.yellow)
+              : kind === "approval" || kind === "offline" ? theme.red
+              : kind === "auth" ? theme.yellow : theme.textFaint
+            const statusColor = isWorkingKind(kind) ? theme.yellow
+              : kind === "approval" || kind === "offline" ? theme.red
+              : kind === "auth" ? theme.yellow
+              : kind === "idle" ? theme.textMuted : theme.textFaint
+            const badges = a.unread ? String(a.unread > 99 ? "99+" : a.unread) : ""
             const usage = usageBadge(a.usage)
             const level = usageLevel(a.usage)
             const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
             const summary = on ? usageSummary(a.usage) : ""
-            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - width(usage) - (usage ? 1 : 0) - 16)
+            // Status under the label, unread beside it; a row too narrow
+            // for the words falls back to icon + duration.
+            const statusAvail = Math.max(6, contentWidth - titleInset - 2)
+            const unreadText = a.unread ? `${a.unread > 99 ? "99+" : a.unread} unread` : ""
+            const fullStatus = [accountStatusLabel(a, now), unreadText].filter(Boolean).join(" · ")
+            const status = width(fullStatus) <= statusAvail ? fullStatus
+              : [accountStatusCompact(a, now), a.unread ? String(a.unread > 99 ? "99+" : a.unread) : ""]
+                  .filter(Boolean).join(" · ")
+            const labelWidth = Math.max(6, contentWidth - titleInset - width(badges) - (badges ? 1 : 0) - width(usage) - (usage ? 1 : 0) - 16)
             const hoveredRemove = hoverAction === `remove:${a.id}`
             const hoveredRename = hoverAction === `rename:${a.id}`
             return (
@@ -105,7 +143,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                   </text>
                   <box flexGrow={1} />
                   {usage ? <text fg={usageColor} attributes={level === "warn" || level === "crit" ? TextAttributes.BOLD : 0} selectable={false} marginRight={1}>{usage}</text> : null}
-                  {badges ? <text fg={a.approvals ? theme.yellow : theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
+                  {badges ? <text fg={theme.link} attributes={TextAttributes.BOLD} selectable={false} marginRight={1}>{badges}</text> : null}
                   <text fg={theme.textFaint} selectable={false} marginRight={1}>{`^${i + 1}`}</text>
                   <box flexShrink={0} backgroundColor={hoveredRename || selected ? theme.selection : undefined}
                     onMouseOver={() => setHoverAction(`rename:${a.id}`)}
@@ -132,23 +170,33 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
                       attributes={TextAttributes.BOLD} selectable={false}>{` ✕ `}</text>
                   </box>
                 </box>
-                {summary ? (
-                  <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)}
-                    {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: theme.link })}
-                    onMouseDown={() => void ctl.showUsage(a.id)}>
-                    <text fg={theme.textFaint} selectable={false} wrapMode="none">
-                      {truncate(summary, Math.max(6, contentWidth - titleInset - 2))}
-                    </text>
-                  </box>
-                ) : null}
+                <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)}
+                  {...(picker ? {} : { border: ["left"] as const, borderStyle: "heavy" as const, borderColor: on ? theme.link : theme.bg })}
+                  onMouseDown={() => { ctl.store.set({ sidebarAccountIndex: i, focus: "sidebar" }); void ctl.switchAccount(a.id) }}>
+                  <text fg={statusColor}
+                    attributes={kind === "approval" || isWorkingKind(kind) ? TextAttributes.BOLD : 0}
+                    selectable={false} wrapMode="none" flexShrink={0}>
+                    {truncate(status, statusAvail)}
+                  </text>
+                  {summary ? (
+                    <box flexShrink={1} marginLeft={1}
+                      onMouseDown={(e) => { e.stopPropagation(); void ctl.showUsage(a.id) }}>
+                      <text fg={theme.textFaint} selectable={false} wrapMode="none">
+                        {truncate(`· ${summary}`, Math.max(0, statusAvail - width(status) - 1))}
+                      </text>
+                    </box>
+                  ) : null}
+                </box>
               </box>
             )
           })}
-          <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)} onMouseDown={() => ctl.openAccountsOverview()}>
-            <text fg={theme.textFaint} selectable={false} wrapMode="none">
-              {truncate("⟳ import · ✎ rename · ✕ remove", Math.max(6, contentWidth - titleInset - 1))}
-            </text>
-          </box>
+          {!short ? (
+            <box flexDirection="row" height={1} flexShrink={0} paddingLeft={titleInset + (picker ? 0 : 1)} onMouseDown={() => ctl.openAccountsOverview()}>
+              <text fg={theme.textFaint} selectable={false} wrapMode="none">
+                {truncate("⟳ import · ✎ rename · ✕ remove", Math.max(6, contentWidth - titleInset - 1))}
+              </text>
+            </box>
+          ) : null}
         </box>
       ) : null}
       <box flexDirection="row" paddingLeft={titleInset} paddingRight={1} paddingTop={1} height={2} flexShrink={0}>
@@ -233,7 +281,7 @@ export function Sidebar({ width: columns = SIDEBAR_WIDTH, picker = false }: { wi
           ]
         })}
       </scrollbox>
-      {version ? (
+      {version && !short ? (
         <box flexShrink={0} paddingLeft={titleInset} paddingRight={1} paddingTop={1} paddingBottom={focused ? 0 : 1} height={focused ? 2 : 3}>
           <text fg={theme.textFaint} selectable={false} wrapMode="none">
             {truncate(`muse-cli ${version}${bridgePath ? ` · ${bridgePath}` : ""}`,

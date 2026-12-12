@@ -66,6 +66,71 @@ ATTACH_MAX_BYTES = 10 * 1024 * 1024
 ATTACH_MAX_COUNT = 4
 ATTACH_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
+ACTIVITY_LABELS = {
+    "working": "working",
+    "tool": "running tool",
+    "browser": "browser task",
+    "approval": "waiting approval",
+    "idle": "idle",
+    "offline": "offline",
+    "auth": "sign-in needed",
+    "connecting": "connecting",
+}
+_CARD_TERMINAL = {
+    "completed", "complete", "done", "stopped", "failed", "failure",
+    "error", "cancelled", "canceled", "succeeded", "success", "finished",
+    "idle", "aborted", "denied", "expired",
+}
+_CARD_ACTIVE = {
+    "running", "in_progress", "pending", "queued", "active", "started",
+    "starting", "working", "thinking", "browsing", "executing",
+    "processing", "waiting", "in_flight", "streaming",
+}
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def _valid_ms(value, now_ms=None):
+    """An epoch-ms timestamp worth trusting, or None (clock-skew guard)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = int(value)
+    if value <= 0 or value > (now_ms or _now_ms()) + 60_000:
+        return None
+    return value
+
+
+def _card_activity(card, assume_active=False):
+    """'browser'/'tool' when a message card actually shows that work.
+
+    Only an explicitly active card counts on its own; while the account is
+    already known to be working (sending/draft), a browser/tool card with
+    no terminal status is enough to name the activity. Anything else is
+    not invented.
+    """
+    if not isinstance(card, dict):
+        return None
+    kind = str(card.get("kind") or "").lower()
+    title = str(card.get("title") or "").lower()
+    status = re.sub(r"[^a-z]+", "_", str(card.get("status") or "").lower()).strip("_")
+    words = set(status.split("_")) if status else set()
+    if status in _CARD_TERMINAL or words & _CARD_TERMINAL:
+        return None
+    active = status in _CARD_ACTIVE or bool(words & _CARD_ACTIVE)
+    if not active and not assume_active:
+        return None
+    text = f"{title} {status.replace('_', ' ')}"
+    if ("browser" in kind or status == "browsing"
+            or re.search(r"\bbrowser (task|running)\b|\bbrowsing\b", text)):
+        return "browser"
+    if ("tool" in kind
+            or re.search(r"\b(running|executing|using|calling) (a |the )?tool\b"
+                         r"|\btool (call|running|execution)\b", text)):
+        return "tool"
+    return None
+
 
 class BadRequest(Exception):
     pass
@@ -420,7 +485,9 @@ def card(p):
     d = p.get("data") if isinstance(p.get("data"), dict) else {}
     shown = _plain(p.get("display_text"))
     link = _LINK_RE.search(shown) or _LINK_RE.search(_plain(p.get("fallback_text")))
-    title, subtitle, url, status = (link.group(1) if link else shown), None, None, None
+    title, subtitle, url = (link.group(1) if link else shown), None, None
+    raw_status = d.get("display_state") or d.get("status")
+    status = raw_status.lower() if isinstance(raw_status, str) and raw_status else None
     if kind == "external_link":
         url = d.get("url") if isinstance(d.get("url"), str) else link and link.group(2)
     elif kind == "internal_link_action_card":
@@ -442,7 +509,6 @@ def card(p):
             shown = _plain(site.get("page_title"))
         title = shown or "Browser task"
         subtitle = site.get("domain") or None
-        status = d.get("display_state") or (d.get("status") or "").lower() or None
     else:
         head, _, rest = shown.partition("\n")
         title, subtitle = (head.strip(), rest.strip() or None) if head.strip() else (title, None)
@@ -650,6 +716,15 @@ class Tracker:
         self.got_reply = False
         self.baseline = 0
         self.deadline = None
+        # Working/status tracking (epoch ms): when the current send/draft
+        # began, the newest card seen, and the last message/draft activity.
+        self.sending_since_ms = None
+        self.draft_since_ms = None
+        self.latest_card = None
+        self.latest_card_seq = -1
+        self.latest_card_at_ms = None
+        self.latest_seq = -1
+        self.last_activity_at_ms = None
 
     def open(self, session_id, events):
         self.close()
@@ -657,22 +732,68 @@ class Tracker:
         self.session_id = session_id
         self.prime(events)
 
+    def _note_message(self, seq, m, at_ms, observed=False):
+        self.latest_seq = max(self.latest_seq, seq)
+        now_ms = _now_ms()
+        at_ms = _valid_ms(at_ms, now_ms)
+        stamps = [s for s in (at_ms, now_ms if observed else None) if s]
+        if stamps:
+            self.last_activity_at_ms = max(
+                [self.last_activity_at_ms or 0, *stamps])
+        if m and m.get("card") and seq >= self.latest_card_seq:
+            self.latest_card = dict(m["card"])
+            self.latest_card_seq = seq
+            self.latest_card_at_ms = at_ms
+        return at_ms
+
+    def _note_draft(self, at_ms):
+        since = at_ms or _now_ms()
+        self.draft_since_ms = min(self.draft_since_ms or since, since)
+
+    def _clear_draft(self, seq):
+        self.pending.discard(seq)
+        self.drafts.pop(seq, None)
+        if not self.pending and not self.drafts:
+            self.draft_since_ms = None
+
     def prime(self, events, newest=True):
         """Mark events the app already has. newest=False for an older page."""
         for ev in events:
             seq = ev.get("seq") or 0
             if newest:
                 self.floor = max(self.floor, seq)
+            m = to_message(ev)
+            at_ms = self._note_message(
+                seq, m,
+                (m or {}).get("at_ms") or ev.get("occurred_at_ms")
+                or ev.get("display_text_updated_at_ms"))
             if ev.get("event_name") == "message.assistant" and not _payload(ev).get("status"):
-                self.pending.add(seq)
-                m = to_message(ev)
-                if m:
-                    self.drafts[seq] = m["text"]
-            elif to_message(ev):
+                if newest or seq >= self.floor:
+                    # A reply still being written, whoever started it: the
+                    # account is working even if this app never sent
+                    # anything. (A draft on an older history page is not
+                    # current work.)
+                    self.pending.add(seq)
+                    self._note_draft(at_ms)
+                    if m:
+                        self.drafts[seq] = m["text"]
+            elif m:
                 self.seen.add(seq)
+                self._clear_draft(seq)
 
     def max_seq(self):
         return max([self.floor, *self.seen, *self.pending])
+
+    def source_since_ms(self, card_activity=None):
+        """Earliest start among the work sources still active, or None."""
+        stamps = []
+        if self.sending and self.sending_since_ms:
+            stamps.append(self.sending_since_ms)
+        if (self.pending or self.drafts) and self.draft_since_ms:
+            stamps.append(self.draft_since_ms)
+        if card_activity and self.latest_card_at_ms:
+            stamps.append(self.latest_card_at_ms)
+        return min(stamps) if stamps else None
 
     def update(self, events, now):
         for ev in sorted(events, key=lambda e: e.get("seq") or 0):
@@ -685,14 +806,17 @@ class Tracker:
                 if seq in self.seen or not fresh:
                     continue
                 self.seen.add(seq)
-                self.pending.discard(seq)
-                self.drafts.pop(seq, None)
+                self._clear_draft(seq)
+                self._note_message(seq, m, m.get("at_ms"), observed=True)
                 self.emit("message", {"session_id": self.session_id, "message": m})
                 if self.sending and cli.is_reply(ev, self.baseline):
                     self.got_reply = True
                     self.deadline = now + self.quiet
             elif m["role"] == "assistant" and fresh and self.drafts.get(seq) != m["text"]:
+                self.pending.add(seq)
                 self.drafts[seq] = m["text"]
+                at_ms = self._note_message(seq, m, m.get("at_ms"), observed=True)
+                self._note_draft(at_ms)
                 self.emit("draft", {"session_id": self.session_id, "message": m})
                 if self.sending:
                     self.deadline = max(self.deadline, now + self.quiet)
@@ -702,10 +826,14 @@ class Tracker:
         self.got_reply = False
         self.baseline = baseline
         self.deadline = now + self.wait
+        self.sending_since_ms = _now_ms()
+        self.last_activity_at_ms = max(
+            self.last_activity_at_ms or 0, self.sending_since_ms)
 
     def check_idle(self, now):
         if self.sending and now >= self.deadline:
             self.sending = False
+            self.sending_since_ms = None
             self.emit("idle", {"session_id": self.session_id, "replied": self.got_reply})
             return True
         return False
@@ -780,6 +908,14 @@ class Backend:
         self.sleep = time.sleep      # injectable for tests
         self.last_activity = 0       # clock() of last successful gateway call
         self._history_cache = {}   # session_id -> {"events", "chat", "at"}
+        # Account working/status snapshot (see _account_status): guarded
+        # because account rows are read from request threads while the
+        # worker thread polls. _activity_at_ms is wall-clock epoch ms,
+        # unlike last_activity above (monotonic, for keepalive).
+        self._status_lock = threading.Lock()
+        self._working_since_ms = None
+        self._activity_at_ms = None
+        self._status_snapshot = None
 
     # -- state the plain chat shares (overridden by the demo) ---------------
     def load_state(self):
@@ -811,11 +947,104 @@ class Backend:
     def download_dir(self):
         return os.path.expanduser(DOWNLOADS)
 
+    # -- working/status ------------------------------------------------------
+    def _note_activity(self, at_ms=None):
+        stamp = _valid_ms(at_ms) if at_ms is not None else _now_ms()
+        if stamp is None:
+            stamp = _now_ms()
+        with self._status_lock:
+            self._activity_at_ms = max(self._activity_at_ms or 0, stamp)
+
+    def _account_status(self):
+        """The working/activity fields of an account row (the contract).
+
+        working (alias: thinking) is true while a send from here is in
+        flight, an assistant draft/pending reply is unfinished — including
+        work started elsewhere that the tracker merely observes — or the
+        newest card shows an active tool/browser task. Activity priority:
+        auth/offline/connecting from the connection, then a waiting
+        approval, then tool/browser from the newest card, then working,
+        then idle.
+        """
+        connection = self.state[0] if self.state else "connecting"
+        pending = len(self.approvals_rows)
+        tracker = self.tracker
+        card_activity = _card_activity(tracker.latest_card)
+        working = bool(tracker.sending or tracker.pending or tracker.drafts
+                       or card_activity)
+        if working and not card_activity:
+            # A status-less tool/browser card only names the activity
+            # while it is still the newest message; an old card must not
+            # relabel unrelated work.
+            card_activity = _card_activity(
+                tracker.latest_card,
+                assume_active=tracker.latest_card_seq >= tracker.latest_seq)
+        with self._status_lock:
+            if working:
+                since = tracker.source_since_ms(card_activity)
+                self._working_since_ms = (
+                    since or self._working_since_ms or _now_ms())
+                working_since = self._working_since_ms
+            else:
+                self._working_since_ms = None
+                working_since = None
+            last_activity = max(self._activity_at_ms or 0,
+                                tracker.last_activity_at_ms or 0) or None
+            self._activity_at_ms = last_activity
+        if connection == "auth_needed":
+            activity = "auth"
+        elif connection == "offline":
+            activity = "offline"
+        elif connection != "online":
+            activity = "connecting"
+        elif pending:
+            activity = "approval"
+        elif card_activity:
+            activity = card_activity
+        elif working:
+            activity = "working"
+        else:
+            activity = "idle"
+        return {
+            "id": self.account_id,
+            "account_id": self.account_id,
+            "connection": connection,
+            "working": working,
+            "thinking": working,
+            "working_since": working_since,
+            "last_activity_at": last_activity,
+            "activity": activity,
+            "activity_label": ACTIVITY_LABELS[activity],
+            "pending_approvals": pending,
+            "approvals": pending,
+            "unread": self.unread_count,
+        }
+
+    def _refresh_account_status(self):
+        """Emit account_status when the snapshot changed; dedupe polls.
+
+        last_activity_at is deliberately not part of the snapshot: draft
+        text growing every poll must not spam the app. The row (accounts
+        method) always carries the fresh value.
+        """
+        status = self._account_status()
+        snapshot = tuple(status[key] for key in (
+            "connection", "working", "thinking", "working_since",
+            "activity", "pending_approvals", "approvals", "unread"))
+        with self._status_lock:
+            if snapshot == self._status_snapshot:
+                return False
+            self._status_snapshot = snapshot
+        self.emit("account_status", status)
+        return True
+
     # -- connection --------------------------------------------------------
     def set_state(self, state, detail=None):
         if (state, detail) != self.state:
             self.state = (state, detail)
+            self._note_activity()
             self.emit("connection", {"state": state, "detail": detail})
+            self._refresh_account_status()
 
     def gw(self):
         if self._gw is not None and getattr(self._gw, "dead", False):
@@ -955,6 +1184,9 @@ class Backend:
         self.expire_approvals()
         if self.tracker.check_idle(self.clock()):
             self.next_poll = self.clock() + self.interval("idle_poll")
+        # Catches idle and anything open/history/send changed since the
+        # last tick; the snapshot dedupe keeps this from spamming.
+        self._refresh_account_status()
 
     def poll(self):
         t = self.tracker
@@ -979,6 +1211,7 @@ class Backend:
         self.last_activity = self.clock()
         self.cache_history(t.session_id, events)
         t.update(events, self.clock())
+        self._refresh_account_status()
 
     def fetch_approvals(self):
         # A hung sentinel must not block the single worker thread for the route's 30 s.
@@ -989,7 +1222,9 @@ class Backend:
         rows = self._auto_approve(rows)
         if rows != self.approvals_rows:
             self.approvals_rows = rows
+            self._note_activity()
             self.emit("approvals", {"pending": rows})
+        self._refresh_account_status()
 
     def _auto_approve(self, rows):
         """Decide eligible cards per this account's opt-in policy.
@@ -1080,6 +1315,7 @@ class Backend:
                     self.unread_count = int(d[key])
                     break
         self.emit("unread", d)
+        self._refresh_account_status()
 
     def chat_gone(self, session_id):
         with self._cache_lock:
@@ -1088,6 +1324,7 @@ class Backend:
             self.tracker.close()
         if self.load_state().get("session_id") == session_id:
             self.save_state({"session_id": None, "title": "main chat"})
+        self._refresh_account_status()
 
     # -- requests ----------------------------------------------------------
     def later(self, name, data):
@@ -1319,17 +1556,24 @@ class Backend:
                     config_dir, acct, self.account_id))
             except Exception:
                 pass
+        status = self._account_status()
         row.update({
             "id": self.account_id, "label": self.account_label,
             "usage_percent": cached.get("percent_used") if cached else None,
             "status": {"online": "signed_in", "auth_needed": "signed_out"}.get(
                 state, row.get("status") or "unknown"),
-            "connection": state,
+            "connection": status["connection"],
             "connection_detail": self.state[1] if self.state else None,
             "vm_id": self._gw.vm_id if self._gw is not None else row.get("vm_id"),
-            "unread": self.unread_count,
-            "approvals": len(self.approvals_rows),
-            "thinking": bool(self.tracker.sending),
+            "unread": status["unread"],
+            "approvals": status["approvals"],
+            "pending_approvals": status["pending_approvals"],
+            "thinking": status["thinking"],
+            "working": status["working"],
+            "working_since": status["working_since"],
+            "last_activity_at": status["last_activity_at"],
+            "activity": status["activity"],
+            "activity_label": status["activity_label"],
             "auto_approve": self.auto_approve,
             "active": not self.background})
         return row
@@ -1422,6 +1666,7 @@ class Backend:
                     self.tracker.open(sid, events)
                 self.next_poll = self.clock()
                 self.save_state(dict(cached["chat"]))
+                self._refresh_account_status()
                 return cached
         try:
             events = self.history_events(sid, limit)
@@ -1434,6 +1679,7 @@ class Backend:
         self.tracker.open(sid, events)
         self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
+        self._refresh_account_status()
         return {"chat": chat, "messages": to_messages(events)}
 
     def m_history(self, p):
@@ -1444,6 +1690,7 @@ class Backend:
         events = self.history_events(sid, _int(p, "limit", 40), before)
         self.cache_history(sid, events)
         self.tracker.prime(events, newest=before is None)
+        self._refresh_account_status()
         return {"messages": to_messages(events)}
 
     def _sent_already(self, sid, text, baseline, attachments=()):
@@ -1545,8 +1792,9 @@ class Backend:
         self.failures, self.backoff, self.reconnect_at = 0, 0, None
         self.tracker.start_send(baseline, now)
         self.next_poll = now + self.send_poll
+        self._refresh_account_status()
         self.later("thinking", {"session_id": sid,
-                                "since_ms": int(time.time() * 1000)})
+                                "since_ms": self.tracker.sending_since_ms})
         return {"sent": True, "baseline": baseline}
 
     def m_new_chat(self, p):
@@ -1563,6 +1811,7 @@ class Backend:
         self.tracker.open(sid, events)
         self.next_poll = self.clock() + self.interval("idle_poll")
         self.save_state(dict(chat))
+        self._refresh_account_status()
         return {"chat": chat}
 
     def m_session_op(self, p):
@@ -1604,6 +1853,8 @@ class Backend:
         gw = self.gw()
         self.check_approval_decision(aid, body.get("expected_message_revision"), decision, scope)
         gw.call_json("egress.approval.decide", path_params={"approval_id": aid}, body=body)
+        self._note_activity()
+        self._refresh_account_status()
         return {"ok": True}
 
     def check_approval_decision(self, aid, rev, decision, scope):
@@ -2116,7 +2367,12 @@ class Supervisor:
             except BaseException as e:
                 # One account's row must not hide every other account.
                 log_exception(f"account row failed for {aid}", e)
-                row = {"id": aid, "label": runtime.backend.account_label}
+                row = {"id": aid, "label": runtime.backend.account_label,
+                       "connection": "offline", "working": False,
+                       "thinking": False, "working_since": None,
+                       "last_activity_at": None, "activity": "offline",
+                       "activity_label": ACTIVITY_LABELS["offline"],
+                       "pending_approvals": 0, "approvals": 0, "unread": 0}
             row["active"] = aid == active_id
             rows.append(row)
         return rows
