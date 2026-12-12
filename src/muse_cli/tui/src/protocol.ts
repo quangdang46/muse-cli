@@ -1,5 +1,8 @@
 export type Chat = { session_id: string | null; title: string; account_id?: string }
 
+/** One pasted/dropped image riding a send request (bridge validates size/mime). */
+export type SendAttachment = { filename: string; mime_type: string; data_base64: string }
+
 /** Plan quota for one account; percent_used null means unlimited. */
 export type AccountUsage = {
   plan?: string | null
@@ -229,7 +232,7 @@ export type Methods = {
   sessions: [A & { archived?: boolean }, { sessions: Session[] }]
   open: [A & { session_id: string | null; title: string; limit?: number; refresh?: boolean; cached?: boolean }, { chat: Chat; messages: Message[]; cached?: boolean }]
   history: [A & { limit?: number; before_seq?: number }, { messages: Message[] }]
-  send: [A & { text: string; in_reply_to?: string }, { sent: boolean; baseline: number }]
+  send: [A & { text: string; in_reply_to?: string; attachments?: SendAttachment[] }, { sent: boolean; baseline: number }]
   new_chat: [A & { title?: string }, { chat: Chat }]
   session_op: [A & { op: string; session_id: string; title?: string }, any]
   status: [A, { vm_id?: string; sessions?: number; unread?: any; identity?: any }]

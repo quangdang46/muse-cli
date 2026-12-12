@@ -4,6 +4,8 @@ Run as `python -m muse_cli.bridge [--demo]`. The app (muse_cli/tui) spawns it
 and talks to it over pipes; docs/TUI.md is the protocol.
 """
 import argparse
+import base64
+import binascii
 import contextlib
 import importlib
 import io
@@ -57,6 +59,12 @@ METHODS = ("connect", "accounts", "account_check", "account_add", "account_remov
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
+# Pasted/dropped images ride chat.stream as attachment items ahead of the
+# text item ({type, mime_type, data_base64, filename}); the server caps a
+# file at 10 MB, the same limit the phone/web upload path enforces.
+ATTACH_MAX_BYTES = 10 * 1024 * 1024
+ATTACH_MAX_COUNT = 4
+ATTACH_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 
 
 class BadRequest(Exception):
@@ -526,6 +534,46 @@ def _str(p, key, required=True):
     if not isinstance(v, str) or not v:
         raise BadRequest(f"'{key}' must be a non-empty string")
     return v
+
+
+def _attachments(p):
+    """Validated chat.stream attachment items from a send request.
+
+    Each entry is {filename, mime_type, data_base64}; only images the
+    server accepts as uploads, at most ATTACH_MAX_COUNT of at most
+    ATTACH_MAX_BYTES each. Raises BadRequest with a user-facing reason.
+    """
+    raw = p.get("attachments")
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > ATTACH_MAX_COUNT:
+        raise BadRequest(f"'attachments' must be a list of at most {ATTACH_MAX_COUNT} images")
+    items = []
+    for a in raw:
+        if not isinstance(a, dict):
+            raise BadRequest("each attachment must be an object")
+        mime = a.get("mime_type")
+        if mime not in ATTACH_MIMES:
+            raise BadRequest(f"unsupported image type {mime!r}; use PNG, JPEG, GIF or WebP")
+        data = a.get("data_base64")
+        if not isinstance(data, str) or not data:
+            raise BadRequest("attachment is missing its image data")
+        try:
+            blob = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            raise BadRequest("attachment image data is not valid base64") from None
+        if not blob:
+            raise BadRequest("attachment image is empty")
+        if len(blob) > ATTACH_MAX_BYTES:
+            raise BadRequest(
+                f"image is {len(blob) // (1024 * 1024)} MB; the limit is "
+                f"{ATTACH_MAX_BYTES // (1024 * 1024)} MB per image")
+        name = a.get("filename")
+        if not isinstance(name, str) or not name.strip():
+            name = "image." + mime.split("/")[1].replace("jpeg", "jpg")
+        items.append({"type": "image", "mime_type": mime,
+                      "data_base64": data, "filename": name.strip()[:200]})
+    return items
 
 
 def _int(p, key, default, low=1, high=500):
@@ -1398,7 +1446,7 @@ class Backend:
         self.tracker.prime(events, newest=before is None)
         return {"messages": to_messages(events)}
 
-    def _sent_already(self, sid, text, baseline):
+    def _sent_already(self, sid, text, baseline, attachments=()):
         """True when history already holds this user message past baseline.
 
         chat.stream has no idempotency key, so after an ambiguous send
@@ -1412,14 +1460,24 @@ class Backend:
             if ev.get("event_name") != "message.user":
                 continue
             m = to_message(ev)
-            if m and m["text"] == text.strip():
+            if not m:
+                continue
+            if m["text"] == text.strip() and (not attachments or m["files"]):
+                return True
+            # An image-only send echoes back with the [image:...] placeholder
+            # stripped, so empty text plus an uploaded file is the echo.
+            if attachments and not text.strip() and m["files"]:
                 return True
         return False
 
     def m_send(self, p):
-        text = _str(p, "text")
+        attachments = _attachments(p)
+        # Text may be empty when the message is just pasted image(s).
+        text = p.get("text")
+        if not isinstance(text, str) or (not text.strip() and not attachments):
+            raise BadRequest("'text' must be a non-empty string")
         reply_to = _str(p, "in_reply_to", required=False)
-        body = {"items": [{"type": "text", "text": text}],
+        body = {"items": [*attachments, {"type": "text", "text": text}],
                 "node_id": self.config()["node_id"], "capabilities": {}}
         if reply_to:
             body["in_reply_to"] = reply_to
@@ -1465,7 +1523,7 @@ class Backend:
                 if frame_sent:
                     try:
                         self.gw()
-                        if self._sent_already(sid, text, baseline):
+                        if self._sent_already(sid, text, baseline, attachments):
                             break   # it landed; do not send a duplicate
                     except Exception as check_err:
                         if _auth_refused(check_err):

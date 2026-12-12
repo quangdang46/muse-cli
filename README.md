@@ -379,6 +379,13 @@ dependencies, which takes a few seconds once per release.
   Copying uses the host clipboard locally (plus `pbcopy` on macOS) and
   OSC 52, so it works through multiplexers such as herdr and tmux
   (`set -g allow-passthrough on`) and over SSH.
+- Screenshot to the clipboard and press `Ctrl+V` in the message box to
+  attach the image (chip with thumbnail above the box; `Enter` sends it
+  with your text, `Esc` removes it). Dragging an image file onto the
+  terminal attaches it too, as do `/paste-image` and `/attach <path>`.
+  Up to 4 images per message, 10 MB each (PNG/JPEG/GIF/WebP). `Cmd+V`
+  cannot do this: with an image on the clipboard the terminal has no
+  text to paste, so the app reads the clipboard itself on `Ctrl+V`.
 - `Ctrl+T` (or clicking **Call Muse** in the status bar) starts and hangs up a
   voice call to Muse over ICE-TCP. Starting needs the chat view open with no
   overlay; hanging up works anywhere. The command palette has both too. Run

@@ -119,6 +119,13 @@ chat / feed / goals / ideas / sessions / ...
   `[image:<mime> workspace/<p>]` and `payload.metadata.attachments[]` has
   `{path: "workspace/<p>", mime_type, filename, bytes_len, width, height}`.
   The bare path downloads like an agent file as `sandbox://workspace/<p>`.
+  Sending one is the mirror image: attachment items ride `chat.stream`'s
+  `items` ahead of the text item as
+  `{type: "image"|"file", mime_type, data_base64, filename}` (the shape
+  muse-ai-connector uses), capped at 10 MB per file server-side. The TUI
+  pastes clipboard/dropped images this way; an image-only send echoes
+  back with empty text plus `metadata.attachments`, which the send-retry
+  duplicate guard treats as the echo.
 - **Quick-reply widgets**: the text holds `[hatch_widget:<widget_id>]` (or
   `[[hatch_widget:<widget_id>]]`) and `payload.widgets[]` has
   `{widget_id, kind: "option", data: {options: [...]}, fallback_text,

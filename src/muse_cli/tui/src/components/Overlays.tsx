@@ -947,6 +947,8 @@ export const HELP: [string, [string, string][]][] = [
       ["/", "commands: /account /accounts /rescan /new /rename /feed …"],
       ["Ctrl+R", "quote a message with your next reply"],
       ["Ctrl+G", "dictate, then stop to put the text in the box (or click 🎙)"],
+      ["Ctrl+V", "attach the clipboard image (screenshot first); Enter sends it, Esc removes"],
+      ["drag image file", "drop an image file onto the terminal to attach it (/attach <path> too)"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
       ["drag over text", "select and copy it (MUSE_CLI_COPY_ON_SELECT=0 turns auto-copy off)"],
