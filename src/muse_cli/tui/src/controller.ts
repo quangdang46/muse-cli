@@ -1,4 +1,6 @@
+import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName, type Attachment } from "./attach"
 import { Bridge, BridgeError } from "./bridge"
+import { readClipboardImage } from "./clipboard"
 import { sortTasks, usageDetail } from "./format"
 import type { Account, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
@@ -945,19 +947,86 @@ export class Controller {
     return this.sendMessage(raw, this.s.quote?.id ?? null, true)
   }
 
+  /** Images staged for the focused account's next message. */
+  attachments(accountId = this.s.activeAccountId): Attachment[] {
+    return this.s.composerAttachments[accountId] ?? []
+  }
+
+  addAttachment(att: Attachment, accountId = this.s.activeAccountId): boolean {
+    const rows = this.attachments(accountId)
+    if (rows.length >= ATTACH_MAX_COUNT) {
+      this.toast(`At most ${ATTACH_MAX_COUNT} images per message`, "error")
+      return false
+    }
+    this.store.set({ composerAttachments: { ...this.s.composerAttachments, [accountId]: [...rows, att] } })
+    this.toast(`Attached ${att.filename} — Enter sends it with your message`, "success")
+    return true
+  }
+
+  removeAttachment(id: string, accountId = this.s.activeAccountId) {
+    this.store.set({
+      composerAttachments: {
+        ...this.s.composerAttachments,
+        [accountId]: this.attachments(accountId).filter((a) => a.id !== id),
+      },
+    })
+  }
+
+  /** Ctrl+V / Cmd+V: stage the clipboard image, if there is one. */
+  async pasteImage(renderer: unknown) {
+    try {
+      const att = await readClipboardImage(renderer as never)
+      if (!att) {
+        this.toast("No image on the clipboard — screenshot first, then Ctrl+V", "error")
+        return
+      }
+      this.addAttachment(att)
+    } catch (e) {
+      this.toast(errText(e), "error")
+    }
+  }
+
+  /** A dragged/pasted image file path; false when the paste is plain text. */
+  attachPath(path: string): boolean {
+    const mime = mimeFromName(path)
+    if (!mime) return false
+    void (async () => {
+      try {
+        const { readFile } = await import("node:fs/promises")
+        const { homedir } = await import("node:os")
+        const full = path.startsWith("~/") ? homedir() + path.slice(1) : path
+        const bytes = new Uint8Array(await readFile(full))
+        this.addAttachment(attachmentFromBytes(bytes, mime, full.split("/").pop()))
+      } catch (e) {
+        this.toast(`Could not attach ${path}: ${errText(e)}`, "error")
+      }
+    })()
+    return true
+  }
+
   private async sendMessage(raw: string, replyTo: string | null, fromComposer: boolean) {
     const text = raw.replace(/\s+$/, "")
-    if (!text.trim()) return
+    const staged = fromComposer ? this.attachments() : []
+    if (!text.trim() && !staged.length) return
     if (text.startsWith("/") && this.runSlash(text)) return
     const key = `p${Date.now()}${Math.random()}`
     this.store.set((s) => ({
       ...(fromComposer ? { quote: null } : {}),
-      pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo }],
+      pending: [...s.pending, { key, text, at_ms: Date.now(), reply_to: replyTo, attachments: staged }],
+      ...(fromComposer && staged.length
+        ? { composerAttachments: { ...s.composerAttachments, [s.activeAccountId]: [] } }
+        : {}),
       thinkingSince: Date.now(),
       awaiting: true,
     }))
     try {
-      await this.request("send", replyTo ? { text, in_reply_to: replyTo } : { text })
+      await this.request("send", {
+        text,
+        ...(replyTo ? { in_reply_to: replyTo } : {}),
+        ...(staged.length
+          ? { attachments: staged.map((a) => ({ filename: a.filename, mime_type: a.mime, data_base64: a.dataBase64 })) }
+          : {}),
+      }, staged.length ? 180_000 : undefined)
     } catch (e) {
       this.store.set((s) => ({
         pending: s.pending.map((p) => (p.key === key ? { ...p, failed: true } : p)),
@@ -1083,8 +1152,14 @@ export class Controller {
   retry(key: string) {
     const p = this.s.pending.find((x) => x.key === key)
     if (!p) return
-    this.store.set((s) => ({ pending: s.pending.filter((x) => x.key !== key) }))
-    this.send(p.text, p.reply_to ?? null)
+    this.store.set((s) => ({
+      pending: s.pending.filter((x) => x.key !== key),
+      ...(p.attachments?.length
+        ? { composerAttachments: { ...s.composerAttachments, [s.activeAccountId]: p.attachments } }
+        : {}),
+    }))
+    if (p.attachments?.length) void this.sendMessage(p.text, p.reply_to ?? null, true)
+    else this.send(p.text, p.reply_to ?? null)
   }
 
   /** Open the message picker to quote one message with the next reply. */
@@ -1135,6 +1210,16 @@ export class Controller {
         if (arg) this.sessionOp("rename", this.s.chat.session_id, arg)
         else this.setOverlay({ kind: "prompt", title: "Rename chat", placeholder: "New title", initial: this.s.chat.title, action: "rename" })
         return true
+      case "paste-image":
+      case "paste":
+        void this.pasteImage(null)
+        return true
+      case "attach": {
+        const path = imagePathFromPaste(arg) ?? (arg.startsWith("/") || arg.startsWith("~/") ? arg : null)
+        if (path && this.attachPath(path)) return true
+        this.toast("Usage: /attach /path/to/image.png — or screenshot, then Ctrl+V", "error")
+        return true
+      }
       case "login":
       case "sync":
       case "rescan":

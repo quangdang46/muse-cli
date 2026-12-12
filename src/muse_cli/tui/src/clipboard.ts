@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { ATTACH_MAX_BYTES, ATTACH_MIMES, attachmentFromBytes, type Attachment } from "./attach"
 import {
   createClipboard,
   createHostClipboard,
@@ -117,4 +118,118 @@ export async function copyText(renderer: CliRenderer, text: string, deps: CopyDe
   }
   const results = await Promise.all(jobs)
   return results.some(Boolean)
+}
+
+/** Capture a command's stdout as bytes (xclip/wl-paste image reads). */
+export function spawnCapture(command: string, args: string[], maxBytes = ATTACH_MAX_BYTES + 1): Promise<Uint8Array | null> {
+  return new Promise((resolve) => {
+    let done = false
+    const chunks: Buffer[] = []
+    let total = 0
+    const finish = (out: Uint8Array | null) => {
+      if (!done) {
+        done = true
+        resolve(out)
+      }
+    }
+    try {
+      const child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] })
+      const timer = setTimeout(() => {
+        child.kill()
+        finish(null)
+      }, 5000)
+      child.on("error", () => {
+        clearTimeout(timer)
+        finish(null)
+      })
+      child.stdout.on("data", (chunk: Buffer) => {
+        total += chunk.length
+        if (total > maxBytes) {
+          clearTimeout(timer)
+          child.kill()
+          finish(new Uint8Array(total)) // oversize marker; validation reports it
+          return
+        }
+        chunks.push(chunk)
+      })
+      child.on("close", (code) => {
+        clearTimeout(timer)
+        finish(code === 0 && total ? new Uint8Array(Buffer.concat(chunks)) : null)
+      })
+    } catch {
+      finish(null)
+    }
+  })
+}
+
+export interface ReadImageDeps {
+  platform?: string
+  env?: NodeJS.ProcessEnv
+  /** Host-clipboard read override for tests; null means "no image there". */
+  hostRead?: () => Promise<{ mime: string; bytes: Uint8Array } | null>
+  capture?: (command: string, args: string[]) => Promise<Uint8Array | null>
+}
+
+/**
+ * Read an image off the system clipboard, or null when there is none.
+ * OpenTUI's native host clipboard is the main path (macOS screenshot
+ * clipboard included); Linux falls back to wl-paste/xclip, and macOS to
+ * osascript writing the PNG pasteboard flavour to a temp file when the
+ * native read is unsupported. Over SSH the clipboard is the remote
+ * machine's, so nothing is read.
+ */
+export async function readClipboardImage(renderer: CliRenderer, deps: ReadImageDeps = {}): Promise<Attachment | null> {
+  const env = deps.env ?? process.env
+  const platform = deps.platform ?? process.platform
+  if (isRemoteSession(env)) return null
+  const capture = deps.capture ?? spawnCapture
+  if (deps.hostRead) {
+    const got = await deps.hostRead().catch(() => null)
+    return got ? attachmentFromBytes(got.bytes, got.mime) : null
+  }
+  try {
+    const result = await serviceFor(renderer).read({ preferredTypes: [...ATTACH_MIMES] })
+    if (result.status === "read") {
+      return attachmentFromBytes(result.representation.bytes, result.representation.mimeType)
+    }
+    if (result.status === "empty") return null
+    if (result.status === "limit-exceeded") {
+      throw new Error("Clipboard image is over the 10 MB limit")
+    }
+  } catch (e) {
+    if (e instanceof Error && /10 MB|Unsupported|empty/.test(e.message)) throw e
+    // Unsupported native read: fall through to the platform tools.
+  }
+  if (platform === "darwin") {
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const { readFile, rm } = await import("node:fs/promises")
+    const file = join(tmpdir(), `muse-paste-${process.pid}-${Date.now()}.png`)
+    const script = [
+      `set pngData to the clipboard as «class PNGf»`,
+      `set f to open for access POSIX file ${JSON.stringify(file)} with write permission`,
+      `write pngData to f`,
+      `close access f`,
+    ].join("\n")
+    const ran = await capture("/usr/bin/osascript", ["-e", script])
+    if (ran === null) {
+      // osascript prints nothing on success; spawnCapture needs output,
+      // so probe the file either way before giving up.
+    }
+    try {
+      const bytes = new Uint8Array(await readFile(file))
+      return attachmentFromBytes(bytes, "image/png")
+    } catch {
+      return null
+    } finally {
+      await rm(file, { force: true }).catch(() => {})
+    }
+  }
+  if (platform === "linux") {
+    const wayland = await capture("wl-paste", ["--type", "image/png"])
+    if (wayland) return attachmentFromBytes(wayland, "image/png")
+    const x11 = await capture("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"])
+    if (x11) return attachmentFromBytes(x11, "image/png")
+  }
+  return null
 }

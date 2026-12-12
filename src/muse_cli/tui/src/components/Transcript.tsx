@@ -88,7 +88,7 @@ function FileChips(props: { files: FileRef[]; hasText: boolean }) {
         const size = f.byte_len ? `${bytes(f.byte_len)}  ·  ` : ""
         return (
           <box key={f.path} flexDirection="column" gap={0}>
-          {isImageFile(f) && imageProtocol.protocol !== "off" ? <ImagePreview file={f} /> : null}
+          {isImageFile(f) && imageProtocol.protocol !== "off" && (f.path.startsWith("sandbox://") || f.path.includes("/media/raw/")) ? <ImagePreview file={f} /> : null}
           <box
             flexDirection="row"
             gap={1}
@@ -454,6 +454,7 @@ export const Transcript = forwardRef<ScrollBoxRenderable, { inset: number; compa
             text={r.p.text}
             at_ms={r.p.at_ms}
             state={r.p.failed ? "failed" : "sending"}
+            files={(r.p.attachments ?? []).map((a) => ({ path: `pending:${a.filename}`, kind: "image", mime: a.mime, label: a.filename, byte_len: a.bytes }))}
             onRetry={r.p.failed ? () => ctl.retry(r.p.key) : undefined}
             quote={r.p.reply_to ? quoted.get(r.p.reply_to) : null}
           />

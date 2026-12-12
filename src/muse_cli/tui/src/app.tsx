@@ -1,6 +1,7 @@
 import { TextAttributes, type Renderable, type ScrollBoxRenderable, type Selection } from "@opentui/core"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/react"
 import { useEffect, useRef } from "react"
+import { isPasteImageKey } from "./attach"
 import { copyOnSelectEnabled, copyText, isCopyKey } from "./clipboard"
 import { DimsContext, useApp, useS } from "./context"
 import { plural, truncate } from "./format"
@@ -341,6 +342,14 @@ export function App() {
     if (key.ctrl && name === "q") return done(), ctl.onQuit()
     if (s.phase !== "ready") {
       if (key.ctrl && name === "c") return done(), ctl.onQuit()
+      return
+    }
+    // Ctrl+V / Cmd+V in the message box stages a clipboard image.
+    // (Cmd+V with an image clipboard usually never reaches the app —
+    // the terminal has no text to paste — so Ctrl+V is the reliable key.)
+    if (isPasteImageKey(key) && s.view === "chat" && s.focus === "composer" && !s.overlay) {
+      done()
+      void ctl.pasteImage(renderer)
       return
     }
     if (isCopyKey(key)) {

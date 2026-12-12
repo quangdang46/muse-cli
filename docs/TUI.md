@@ -297,7 +297,7 @@ because every account's main chat is `session_id: null`.
 | `sessions` | `{"archived": false}` | `{"sessions": [Session]}`; main chat first, then pinned, then by `updated_at_ms` desc. `archived: true` also lists archived chats |
 | `open` | `{"session_id": str\|null, "title": str, "limit": 40}` | `{"chat": Chat, "messages": [Message], "cached"?}`; sets the active chat and saves `chat.json`. With `"cached": true`, a chat with cached history (kept current by background polls) returns immediately with `"cached": true` and refreshes via poll events; `"refresh": true` forces a history fetch. `not_found` for a deleted chat |
 | `history` | `{"limit": 40, "before_seq": int?}` | `{"messages": [Message]}` for the active chat |
-| `send` | `{"text": str, "in_reply_to"?: str}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID. Emits `thinking`, `draft`, `message`, `idle` events |
+| `send` | `{"text": str, "in_reply_to"?: str, "attachments"?: [{"filename", "mime_type", "data_base64"}]}` | `{"sent": true, "baseline": seq}`; optional `in_reply_to` is the quoted message's ID; attachments are pasted images (PNG/JPEG/GIF/WebP, ≤4, ≤10 MB each, text may be empty with them). Emits `thinking`, `draft`, `message`, `idle` events |
 | `approvals` | `{}` | `{"pending": [Approval]}`; force a sentinel read |
 | `voice_call_start` | `{"attempt_id": str}` | `null`. The bridge reports call state through `voice_call` events. |
 | `voice_call_stop` | `{"attempt_id": str}` | `{"stopping": bool}`. True means teardown is underway and a `voice_call` event follows. False means the call has already ended. |
@@ -372,3 +372,22 @@ Blocks are only 2×2 subpixels per cell with no dither/background options
 in OpenTUI, so a small box made detailed or dark images look sparse;
 in herdr the app toasts the kitty_graphics hint once when an image
 renders as blocks.
+
+### Pasting images into the composer
+
+Screenshot to the clipboard, then **Ctrl+V** in the message box stages the
+image as a chip with a thumbnail above the composer; Enter sends it with
+the text (or alone), Esc or the chip's ✕ unstages it, at most 4 images of
+at most 10 MB each (PNG/JPEG/GIF/WebP). Dragging an image file onto the
+terminal works too: the bracketed-paste path is recognised and attached
+instead of inserted as text, as is `/attach <path>`; `/paste-image` is
+Ctrl+V as a command. Ordinary text paste is untouched.
+
+Why a key of our own: with an image on the clipboard the terminal has no
+text to bracketed-paste, so Cmd+V reaches the app as nothing. Ctrl+V (or
+Cmd+V when the terminal reports Super) makes the app read the host
+clipboard itself — OpenTUI's native clipboard service, with an osascript
+PNG-pasteboard fallback on macOS and wl-paste/xclip on Linux. Over SSH
+the clipboard belongs to the remote machine, so nothing is read. Staged
+images are per account, like drafts. The bridge validates mime/size and
+sends them as `chat.stream` attachment items ahead of the text item.

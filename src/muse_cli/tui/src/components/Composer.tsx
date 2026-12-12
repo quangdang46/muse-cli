@@ -2,7 +2,9 @@ import { TextAttributes, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard } from "@opentui/react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react"
 import { useApp, useS, useTick } from "../context"
-import { fuzzyScore, quotePreview, truncate } from "../format"
+import { imagePathFromPaste } from "../attach"
+import { bytes, fuzzyScore, quotePreview, truncate } from "../format"
+import { base64ToBytes, detectImageProtocol } from "../terminal-image"
 import { theme } from "../theme"
 
 export const SLASH = [
@@ -23,6 +25,8 @@ export const SLASH = [
   { cmd: "/remove-account", args: "[name|number]", desc: "Remove an account" },
   { cmd: "/auto-approve", args: "[off|safe|all]", desc: "Auto-approve permissions for this account" },
   { cmd: "/rescan", args: "", desc: "Auto-import accounts from Chrome profiles" },
+  { cmd: "/paste-image", args: "", desc: "Attach the clipboard image (Ctrl+V)" },
+  { cmd: "/attach", args: "<path>", desc: "Attach an image file" },
   { cmd: "/help", args: "", desc: "Keys and commands" },
   { cmd: "/quit", args: "", desc: "Leave muse-cli" },
 ]
@@ -39,6 +43,8 @@ export function recallList(inChat: string[], sent: string[]): string[] {
 }
 
 export type ComposerHandle = { clear(): boolean; insert(text: string): void; insertDictation(text: string): void; isEmpty(): boolean; menuOpen(): boolean }
+
+const NO_ATTACHMENTS: never[] = []
 
 const KEYS = [
   { name: "return", action: "submit" as const },
@@ -58,6 +64,8 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   const dictationPartial = useS((s) => s.dictationPartial)
   const tick = useTick(500, dictation === "recording")
   const quote = useS((s) => s.quote)
+  const attachments = useS((s) => s.composerAttachments[s.activeAccountId] ?? NO_ATTACHMENTS)
+  const thumbProtocol = detectImageProtocol().protocol
   // The quoted message may not be in the loaded page; then only the speaker shows.
   const quoted = useMemo(() => (quote ? quotePreview(messages.find((m) => m.id === quote.id)) : ""), [quote, messages])
   const ta = useRef<TextareaRenderable>(null)
@@ -80,7 +88,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
   }, [slashQuery])
   const menuOpen = props.focused && matches.length > 0 && !(matches.length === 1 && matches[0]!.cmd === text)
   const start = Math.max(0, Math.min(pick - 4, matches.length - 8))
-  const ready = !!text.trim()
+  const ready = !!text.trim() || attachments.length > 0
   const busy = dictation === "starting" || dictation === "stopping"
   const mic = dictation === "recording" ? "🎙 REC Ctrl+G" : busy ? "🎙 … Ctrl+G" : props.focused ? "🎙 Ctrl+G" : "🎙"
   const micColor = dictation === "recording" ? (tick % 2 ? theme.red : theme.pink) : dictation === "idle" ? theme.textFaint : theme.yellow
@@ -171,7 +179,7 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
       }
       value = c.cmd
     }
-    if (!value.trim()) return
+    if (!value.trim() && !attachments.length) return
     t.setText("")
     sync()
     sent.current = [...sent.current.slice(-99), value]
@@ -184,6 +192,12 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
     // Esc drops an armed quote, whether or not the command menu is open.
     if (key.name === "escape" && quote) {
       ctl.setQuote(null)
+      key.preventDefault()
+      return
+    }
+    // Esc with no quote/menu unstages the last pasted image.
+    if (key.name === "escape" && !menuOpen && attachments.length) {
+      ctl.removeAttachment(attachments[attachments.length - 1]!.id)
       key.preventDefault()
       return
     }
@@ -222,6 +236,22 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
 
   return (
     <box flexDirection="column" flexShrink={0} marginX={props.inset} marginTop={props.compact ? 1 : 0} marginBottom={1}>
+      {attachments.length ? (
+        <box flexDirection="row" flexShrink={0} gap={1} marginBottom={1}>
+          {attachments.map((a) => (
+            <box key={a.id} flexDirection="row" gap={1} backgroundColor={theme.raised} paddingX={1} alignItems="center">
+              {thumbProtocol !== "off" ? (
+                <image source={base64ToBytes(a.dataBase64)} protocol={thumbProtocol} fit="fit" width={6} height={3} />
+              ) : null}
+              <text fg={theme.text} selectable={false}>{`IMG ${truncate(a.filename, 24)} · ${bytes(a.bytes)}`}</text>
+              <box flexShrink={0} onMouseDown={() => ctl.removeAttachment(a.id)}>
+                <text fg={theme.textFaint} selectable={false}>✕</text>
+              </box>
+            </box>
+          ))}
+          <text fg={theme.textFaint} selectable={false}>Enter sends · Esc removes</text>
+        </box>
+      ) : null}
       {quote ? (
         <box
           flexDirection="row"
@@ -300,6 +330,11 @@ export const Composer = forwardRef<ComposerHandle, { focused: boolean; width: nu
             keyBindings={KEYS}
             onSubmit={submit}
             onContentChange={sync}
+            onPaste={(event: any) => {
+              const pasted = new TextDecoder().decode(event.bytes ?? new Uint8Array())
+              const path = imagePathFromPaste(pasted)
+              if (path && ctl.attachPath(path)) event.preventDefault()
+            }}
             flexGrow={1}
           />
           <box flexShrink={0} flexDirection="row" gap={1} alignItems="center">

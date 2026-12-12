@@ -209,6 +209,35 @@ describe("App", () => {
     expect(fake.sent.find((r) => r.method === "send")?.params.text).toBe("ping")
   })
 
+  test("a staged image shows a chip, Esc removes it, Enter sends it", async () => {
+    const { setup: s, frame, fake, ctl, store } = await mount()
+    await frame((x) => x.includes("Message your Muse"))
+    const { attachmentFromBytes } = await import("../src/attach")
+    const png = new Uint8Array(Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64"))
+    ctl.addAttachment(attachmentFromBytes(png, "image/png", "shot.png"))
+    const chip = await frame((x) => x.includes("IMG shot.png"))
+    expect(chip).toContain("Enter sends")
+    // Esc unstages it again.
+    s.mockInput.pressEscape()
+    await frame((x) => !x.includes("IMG shot.png"))
+    expect(ctl.attachments()).toHaveLength(0)
+    // Stage again and send with text: attachments ride the send request.
+    ctl.addAttachment(attachmentFromBytes(png, "image/png", "shot.png"))
+    await frame((x) => x.includes("IMG shot.png"))
+    await s.mockInput.typeText("look at this")
+    s.mockInput.pressEnter()
+    await frame(() => fake.sent.some((r: any) => r.method === "send"))
+    const send = fake.sent.find((r: any) => r.method === "send")
+    expect(send.params.text).toBe("look at this")
+    expect(send.params.attachments).toHaveLength(1)
+    expect(send.params.attachments[0].filename).toBe("shot.png")
+    expect(send.params.attachments[0].mime_type).toBe("image/png")
+    expect(ctl.attachments()).toHaveLength(0)
+    expect(store.get().pending[0]?.attachments?.[0]?.filename ?? "shot.png").toBe("shot.png")
+  })
+
   test("composer drafts stay with their account when switching", async () => {
     const { setup: s, frame, store, ctl } = await mount()
     await frame((x) => x.includes("Message your Muse"))

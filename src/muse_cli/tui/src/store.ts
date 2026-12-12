@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react"
+import type { Attachment } from "./attach"
 import type {
   Account,
   Approval,
@@ -53,7 +54,7 @@ export type Overlay =
 
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
-export type Pending = { key: string; text: string; at_ms: number; failed?: boolean; reply_to?: string | null }
+export type Pending = { key: string; text: string; at_ms: number; failed?: boolean; reply_to?: string | null; attachments?: Attachment[] }
 export type DictationState = "idle" | "starting" | "recording" | "stopping"
 
 /** A message the next send replies to; its preview text comes from `messages`. */
@@ -72,6 +73,8 @@ export type State = {
   activeAccountId: string
   /** Unsent message-box text per account id, so drafts never cross accounts. */
   composerDrafts: Record<string, string>
+  /** Images staged in the message box per account id, sent with the next message. */
+  composerAttachments: Record<string, Attachment[]>
   connection: ConnectionState
   connectionDetail: string
   vmId: string
@@ -136,6 +139,7 @@ export function initialState(): State {
     accounts: [],
     activeAccountId: "",
     composerDrafts: {},
+    composerAttachments: {},
     connection: "connecting",
     connectionDetail: "",
     vmId: "",

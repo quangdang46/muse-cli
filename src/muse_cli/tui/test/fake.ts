@@ -233,7 +233,8 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           throw { kind: "gateway", message: "test send rejected" }
         }
         const sid = active
-        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now(), reply_to: params.in_reply_to ?? null }
+        const user = { ...msg(++seq, "user", params.text, 0), at_ms: Date.now(), reply_to: params.in_reply_to ?? null,
+          files: (params.attachments ?? []).map((a: any) => ({ path: `sandbox://workspace/${a.filename}`, kind: "image", mime: a.mime_type, label: a.filename, byte_len: Math.floor(a.data_base64.length * 3 / 4) })) }
         ;(data().messages[key()] ??= []).push(user)
         const reply = `You said **${params.text}**. Here's a list:\n\n- one\n- two`
         const id = `assistant-${++seq}`

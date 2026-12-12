@@ -1784,6 +1784,68 @@ class SendRetryTest(unittest.TestCase):
         self.assertNotIn("CurlError", conn[-1]["detail"])
 
 
+class AttachSendTest(unittest.TestCase):
+    """Pasted images ride chat.stream as attachment items before the text."""
+
+    PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+
+    def backend(self, gw):
+        b = bridge.Backend(lambda n, d: None, clock=Clock(),
+                           connect=lambda cfg: gw,
+                           cfg={"node_id": "n1", "cookies_file": "x"})
+        st = {"session_id": None, "title": "main chat"}
+        b.load_state = lambda: dict(st)
+        b.save_state = lambda s: st.update(s)
+        b.sleep = lambda _s: None
+        b.dispatch("open", {"session_id": None})
+        return b
+
+    def test_image_attachment_items_precede_text(self):
+        gw = FakeGW()
+        gw.events = [ev(1)]
+        b = self.backend(gw)
+        out = b.dispatch("send", {"text": "look", "attachments": [
+            {"filename": "shot.png", "mime_type": "image/png",
+             "data_base64": self.PNG}]})
+        self.assertTrue(out["sent"])
+        method, body = gw.opened[-1]
+        self.assertEqual(method, "chat.stream")
+        self.assertEqual(body["items"][0], {"type": "image", "mime_type": "image/png",
+                                            "data_base64": self.PNG,
+                                            "filename": "shot.png"})
+        self.assertEqual(body["items"][1], {"type": "text", "text": "look"})
+
+    def test_image_only_send_needs_no_text(self):
+        gw = FakeGW()
+        gw.events = [ev(1)]
+        b = self.backend(gw)
+        out = b.dispatch("send", {"text": "", "attachments": [
+            {"mime_type": "image/png", "data_base64": self.PNG}]})
+        self.assertTrue(out["sent"])
+        self.assertEqual(gw.opened[-1][1]["items"][0]["filename"], "image.png")
+
+    def test_bad_attachments_are_rejected_cleanly(self):
+        import base64 as b64
+        gw = FakeGW()
+        gw.events = [ev(1)]
+        b = self.backend(gw)
+        big = b64.b64encode(b"x" * (bridge.ATTACH_MAX_BYTES + 1)).decode()
+        for params in (
+            {"text": "x", "attachments": [{"mime_type": "image/tiff",
+                                           "data_base64": self.PNG}]},
+            {"text": "x", "attachments": [{"mime_type": "image/png",
+                                           "data_base64": "!!!not-base64"}]},
+            {"text": "x", "attachments": [{"mime_type": "image/png",
+                                           "data_base64": big}]},
+            {"text": "x", "attachments": [{"mime_type": "image/png",
+                                           "data_base64": self.PNG}] * 5},
+            {"text": "", "attachments": []},
+        ):
+            with self.assertRaises(bridge.BadRequest):
+                b.dispatch("send", params)
+        self.assertEqual(gw.opened, [])
+
+
 class TransientClassificationTest(unittest.TestCase):
     def test_classification(self):
         from curl_cffi.requests.exceptions import CurlError
