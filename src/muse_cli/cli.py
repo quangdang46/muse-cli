@@ -2455,6 +2455,13 @@ def cmd_tui(args):
         sys.exit(code)
 
 
+def cmd_mcp(args):
+    from . import mcp
+    demo = getattr(args, "demo", False) or os.environ.get("MUSE_CLI_DEMO") == "1"
+    validate_selected_account(demo=demo)
+    mcp.main(demo=demo)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version",
@@ -2598,6 +2605,19 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="made-up data for screenshots; never touches muse.ai")
     p.set_defaults(fn=cmd_tui)
+    p = sub.add_parser(
+        "mcp", help="MCP server over stdio: let another coding agent "
+                    "manage every account (see docs/MCP.md)",
+        description="Model Context Protocol server on stdin/stdout. "
+                    "Point Claude Code, Codex, Cursor or another MCP "
+                    "client at `muse-cli mcp`; it can then list accounts "
+                    "and chats, send messages as you, wait for replies, "
+                    "decide approvals and read usage across all accounts. "
+                    "Stdout is protocol only; logs go to stderr.")
+    p.add_argument("--demo", action="store_true",
+                   help="serve the made-up demo accounts; never touches "
+                        "muse.ai")
+    p.set_defaults(fn=cmd_mcp)
     p = sub.add_parser("doctor",
                        help="diagnose accounts, logins, dedicated browser and Bun")
     p.add_argument("--account", dest="doctor_account", default=None, metavar="ID",
@@ -2849,7 +2869,7 @@ def main(argv=None):
             args.cmd, args.fn = "chat", _chat
     # A piped command prints JSON. The notice stays off unless both streams
     # are a terminal, and `update` is already doing the upgrade.
-    notice = None if args.cmd == "update" else start_update_check()
+    notice = None if args.cmd in ("update", "mcp") else start_update_check()
     if args.cmd == "tui":
         args.update_check = notice
     try:
