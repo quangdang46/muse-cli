@@ -146,6 +146,9 @@ keeping each timestamp, grouped by day when all outcomes match.
   gateway (`muse_cli/demo.py`) answers with the real server's shapes, and a
   reply streams in word by word. `MUSE_CLI_DEMO_SPEED=N` plays every demo
   delay N times faster; in demo mode `idle` comes 3 s after the last reply.
+  The three demo accounts start in different states so the account list is
+  visibly alive: Personal idle, Work waiting on an approval, and Research
+  working on a reply started about two minutes earlier.
 
 ## Bridge protocol
 
@@ -256,6 +259,7 @@ once and Deny.
 | ------------ | ---- | ---- |
 | `ready`      | `{"version", "demo"}` | first line, before any connection |
 | `connection` | `{"state": "connecting"\|"online"\|"offline"\|"auth_needed", "detail"}` | connection state changes |
+| `account_status` | `{"id", "account_id", "connection", "working", "thinking", "working_since", "last_activity_at", "activity", "activity_label", "pending_approvals", "approvals", "unread"}` | the account's working/activity snapshot changed (connection, working start/end, activity, approvals or unread); deduped, so polls do not spam it |
 | `message`    | `{"session_id", "message": Message}` | a new final message in the active chat (user or assistant), ordered by seq |
 | `draft`      | `{"session_id", "message": Message}` | the assistant's in-progress reply changed (`final: false`) |
 | `thinking`   | `{"session_id", "since_ms"}` | after `send`, until the first reply |
@@ -271,6 +275,22 @@ once and Deny.
 microphone and Voyager failures). Events can arrive before the start reply.
 The app matches them by `recording_id` and ignores events after cancellation.
 
+Account rows (the `accounts` method, and `account_status` events) carry
+the working/status contract: `working` (bool; `thinking` is its alias) is
+true while a send from this app is in flight, an assistant draft/pending
+reply is unfinished — including work started elsewhere that the tracker
+merely observes — or the newest message card shows an active tool/browser
+task. `working_since` is the epoch-ms start of that work (null when not
+working) and `last_activity_at` the epoch-ms of the latest message, draft,
+approval or connection activity (null before any). `activity` is one of
+`working`, `tool`, `browser`, `approval`, `idle`, `offline`, `auth`,
+`connecting`, with a short `activity_label` (`working`, `running tool`,
+`browser task`, `waiting approval`, `idle`, `offline`, `sign-in needed`,
+`connecting`). Priority: auth/offline/connecting from the connection, then
+`approval` when `pending_approvals` (alias `approvals`) is non-zero, then
+tool/browser only when the newest draft/message card actually shows it
+(kind/title/status), then `working`, then `idle`. `unread` is unchanged.
+
 Each account runtime tracks one active chat (`open` for that account). It
 polls that chat's history: every 1 s from `send` until `idle`, otherwise
 every 8 s (16 s in the background), and emits `message` for every final
@@ -285,7 +305,7 @@ because every account's main chat is `session_id: null`.
 | method | params | result |
 | ------ | ------ | ------ |
 | `connect` | `{"account_id"?}` | `{"account_id", "vm_id", "chat": Chat, "identity", "accounts": [Account], "active_account_id"}`; focuses that account, uses its `chat.json` for the last chat. An already-online account with a fresh identity answers from cache (`"cached": true`) without reconnecting or refetching identity, so switching is instant. A sign-in failure returns `auth_error` (or `connection_error`) with the account list instead of an error, so other accounts stay usable |
-| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, identity_name, last_used_at, last_checked_at, has_cookies, cookie_expires_at (epoch seconds, null for session/no cookie), usage_percent (cached, may be null), unread, approvals, thinking |
+| `accounts` | `{}` | `{"accounts": [Account], "active_account_id"}`; Account rows carry label, status, connection, vm_id, identity_name, last_used_at, last_checked_at, has_cookies, cookie_expires_at (epoch seconds, null for session/no cookie), usage_percent (cached, may be null), unread, approvals, pending_approvals, thinking, working, working_since, last_activity_at, activity, activity_label |
 | `account_check` | `{"account_id"?}` | sign-in probe for one account |
 | `account_add` | `{"label"}` | registers a new account and starts its runtime; the app then runs `login` for it |
 | `account_remove` | `{"account_id", "purge"?}` | `{"accounts", "active_account_id"}`; stops that account's runtime and unregisters it (`purge` also deletes its files). Removing the focused account moves focus to the first remaining one. Refuses only removing the last remaining account (the default account can be removed while others remain). Demo accounts are removed in memory |

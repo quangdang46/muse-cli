@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { accountActivity, accountStatusCompact, accountStatusLabel, accountsStatusSummary, workingDuration } from "../src/account-status"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, chromeSyncText, countUnread } from "../src/controller"
 import { accountPill, ago, cadence, clock, cookieExpiry, fileName, fuzzyScore, meterBar, parseDate, plural, truncate, truncateTitle, usageBadge, usageDetail, usageLevel, when, whenAgo, zone } from "../src/format"
@@ -474,6 +475,137 @@ describe("Controller", () => {
     expect(cookieExpiry({ ...base, has_cookies: false }, now).text).toContain("no login saved")
     expect(whenAgo(null, now)).toBe("never")
     expect(whenAgo(new Date(now - 2 * 3600_000).toISOString(), now)).toBe("2h ago")
+  })
+
+  test("account status labels, compact form and fleet summary", () => {
+    const now = 1_700_000_000_000
+    const base = { id: "x", label: "X", status: "signed_in" as const, connection: "online" as const, has_cookies: true }
+    const at = (patch: object) => ({ ...base, ...patch }) as any
+    expect(accountStatusLabel(at({ activity: "working", working: true, working_since: now - 2 * 60_000 }), now)).toBe("working 2m")
+    expect(accountStatusLabel(at({ activity: "tool", working: true, working_since: now - 45_000 }), now)).toBe("running tool 45s")
+    expect(accountStatusLabel(at({ activity: "browser", working: true, working_since: now - 60_000 }), now)).toBe("browser task 1m")
+    expect(accountStatusLabel(at({ activity: "approval", pending_approvals: 1 }), now)).toBe("⚠ approval")
+    expect(accountStatusLabel(at({ activity: "idle" }), now)).toBe("idle")
+    expect(accountStatusLabel(at({ connection: "offline" }), now)).toBe("offline")
+    expect(accountStatusLabel(at({ connection: "auth_needed", status: "signed_out" }), now)).toBe("sign-in needed")
+    expect(accountStatusLabel(at({ connection: "connecting", status: "unknown" }), now)).toBe("connecting")
+    // Thinking alone (older bridge) still reads as working; a richer
+    // bridge label is kept, a stale one is not.
+    expect(accountStatusLabel(at({ thinking: true, working_since: now - 90_000 }), now)).toBe("working 1m")
+    expect(accountStatusLabel(at({ activity: "tool", activity_label: "running tool: search",
+      working: true, working_since: now - 45_000 }), now)).toBe("running tool: search 45s")
+    expect(accountStatusLabel(at({ activity: "idle", activity_label: "working" }), now)).toBe("idle")
+    // Bridge priority: connection, then approval, then working.
+    expect(accountActivity(at({ working: true, pending_approvals: 2 }))).toBe("approval")
+    expect(accountActivity(at({ working: true, activity: "working", connection: "offline" }))).toBe("offline")
+    expect(accountActivity(at({ pending_approvals: 1, connection: "offline" }))).toBe("offline")
+    expect(accountStatusLabel(at({ activity: "approval", activity_label: "waiting approval",
+      pending_approvals: 1 }), now)).toBe("⚠ approval")
+    expect(accountStatusCompact(at({ activity: "working", working_since: now - 2 * 60_000 }), now)).toBe("◐ 2m")
+    expect(accountStatusCompact(at({ activity: "tool", working_since: now - 45_000 }), now)).toBe("⚙ 45s")
+    expect(accountStatusCompact(at({ activity: "browser", working_since: now - 60_000 }), now)).toBe("◎ 1m")
+    expect(accountStatusCompact(at({ pending_approvals: 1 }), now)).toBe("⚠")
+    expect(accountStatusCompact(at({ activity: "idle" }), now)).toBe("○")
+    expect(workingDuration(now - 65 * 60_000, now)).toBe("1h05m")
+    expect(workingDuration(null, now)).toBe("")
+
+    const fleet = [
+      at({ activity: "working", working: true }), at({ activity: "tool", working: true }),
+      at({ activity: "browser", working: true }), at({ pending_approvals: 1 }),
+      at({ activity: "idle" }), at({ activity: "idle" }), at({ activity: "idle" }), at({ activity: "idle" }),
+    ]
+    expect(accountsStatusSummary(fleet)).toBe("3 working · 1 approval · 4 idle")
+    expect(accountsStatusSummary(fleet, { short: true })).toBe("3 working · 1 approval")
+    expect(accountsStatusSummary([at({ activity: "idle" }), at({ activity: "idle" })])).toBe("2 idle")
+    expect(accountsStatusSummary([at({ activity: "idle" })], { short: true })).toBe("")
+    expect(accountsStatusSummary([])).toBe("")
+    expect(accountsStatusSummary([at({ connection: "offline" }), at({ activity: "idle" })]))
+      .toBe("1 offline · 1 idle")
+  })
+
+  test("account_status and activity events patch rows without resetting working_since", async () => {
+    const fake = createFakeTransport()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(fake), store)
+    await ctl.boot()
+    await until(() => store.get().accounts.some((a) => a.id === "research"))
+    const row = (id: string) => store.get().accounts.find((a) => a.id === id)!
+    // Fake fleet: Personal idle, Work approval, Research working ~2m.
+    expect(accountActivity(row("personal"))).toBe("idle")
+    expect(accountActivity(row("work"))).toBe("approval")
+    expect(accountStatusLabel(row("research"))).toBe("working 2m")
+    const researchSince = row("research").working_since!
+
+    // Repeated drafts/thinking keep the original start.
+    fake.emitEvent("draft", { account_id: "research", session_id: null, message: {
+      seq: 500, id: "draft-500", role: "assistant", text: "…", at_ms: Date.now(),
+      final: false, push: false, files: [] } })
+    fake.emitEvent("thinking", { account_id: "research", session_id: null, since_ms: Date.now() })
+    await Bun.sleep(20)
+    expect(row("research").working_since).toBe(researchSince)
+    expect(row("research").working).toBe(true)
+
+    // Authoritative snapshot: tool flavour + its own start time.
+    const toolSince = Date.now() - 45_000
+    fake.emitEvent("account_status", { account_id: "research", connection: "online",
+      thinking: true, working: true, working_since: toolSince,
+      last_activity_at: Date.now(), activity: "tool", activity_label: "running tool",
+      approvals: 0, pending_approvals: 0, unread: 3 })
+    await until(() => row("research").activity === "tool")
+    expect(row("research").working_since).toBe(toolSince)
+    expect(row("research").unread).toBe(3)
+    expect(accountStatusLabel(row("research"))).toBe("running tool 45s")
+
+    // A draft after that keeps the tool flavour and start.
+    fake.emitEvent("draft", { account_id: "research", session_id: null, message: {
+      seq: 501, id: "draft-501", role: "assistant", text: "more", at_ms: Date.now(),
+      final: false, push: false, files: [] } })
+    await Bun.sleep(20)
+    expect(row("research").activity).toBe("tool")
+    expect(row("research").working_since).toBe(toolSince)
+
+    // Idle clears working and the clock.
+    fake.emitEvent("idle", { account_id: "research", session_id: null, replied: true })
+    await until(() => row("research").activity === "idle")
+    expect(row("research").working).toBe(false)
+    expect(row("research").thinking).toBe(false)
+    expect(row("research").working_since).toBeNull()
+
+    // Approvals flip the row and back, keeping the working clock.
+    const personalSince = Date.now() - 30_000
+    fake.emitEvent("thinking", { account_id: "personal", session_id: null, since_ms: personalSince })
+    await until(() => row("personal").working === true)
+    expect(row("personal").working_since).toBe(personalSince)
+    fake.setApprovals([{ id: "ap-p", session_id: null, title: "Post?", action: "Post",
+      summary: "", details: [], expires_at_ms: null, revision: 1,
+      options: [{ kind: "allow_once", label: "Allow" }] }], "personal")
+    await until(() => row("personal").activity === "approval")
+    expect(row("personal").pending_approvals).toBe(1)
+    expect(row("personal").working_since).toBe(personalSince)
+    fake.setApprovals([], "personal")
+    await until(() => row("personal").activity === "working")
+    expect(row("personal").pending_approvals).toBe(0)
+    expect(row("personal").working_since).toBe(personalSince)
+
+    // A landed final reply idles the account; connection loss shows
+    // offline even though the row last said working.
+    fake.emitEvent("message", { account_id: "personal", session_id: null, message: {
+      seq: 502, id: "assistant-502", role: "assistant", text: "done", at_ms: Date.now(),
+      final: true, push: false, files: [] } })
+    await until(() => row("personal").activity === "idle")
+    expect(row("personal").working_since).toBeNull()
+    fake.emitEvent("thinking", { account_id: "personal", session_id: null, since_ms: Date.now() })
+    await until(() => row("personal").activity === "working")
+    fake.emitEvent("connection", { account_id: "personal", state: "offline" })
+    await until(() => row("personal").activity === "offline")
+    fake.emitEvent("connection", { account_id: "personal", state: "online" })
+    await until(() => row("personal").activity === "working")
+    fake.emitEvent("account_status", { account_id: "personal", connection: "online",
+      thinking: false, working: false, working_since: null,
+      last_activity_at: Date.now(), activity: "idle", activity_label: "idle",
+      approvals: 0, pending_approvals: 0, unread: row("personal").unread })
+    await until(() => row("personal").activity === "idle")
+    expect(row("personal").working).toBe(false)
   })
 
   test("connection events keep sign-in status; rescan reconnects an expired account", async () => {

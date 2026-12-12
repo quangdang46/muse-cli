@@ -54,12 +54,16 @@ export function fakeData() {
 export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent: any[]; emitEvent: (event: string, data: unknown) => void; setApprovals: (rows: any[], accountId?: string) => void } {
   const accounts: any[] = [
     { id: "personal", label: "Personal", status: "signed_in", connection: "online", has_cookies: true,
-      identity_name: "Test Muse", vm_id: "vm-personal", unread: 2, approvals: 0, thinking: false,
+      identity_name: "Test Muse", vm_id: "vm-personal", unread: 2, approvals: 0, pending_approvals: 0,
+      thinking: false, working: false, working_since: null, last_activity_at: now - 2 * min,
+      activity: "idle", activity_label: "idle",
       last_used_at: new Date(now - 5 * min).toISOString(),
       last_checked_at: Math.floor((now - 12 * min) / 1000),
       cookie_expires_at: Math.floor(now / 1000) + 3 * 24 * 3600, usage_percent: 28 },
     { id: "work", label: "Work", status: "signed_in", connection: "online", has_cookies: true,
-      identity_name: "Work Muse", vm_id: "vm-work", unread: 1, approvals: 0, thinking: true,
+      identity_name: "Work Muse", vm_id: "vm-work", unread: 1, approvals: 1, pending_approvals: 1,
+      thinking: true, working: true, working_since: now - 5 * min, last_activity_at: now - min,
+      activity: "approval", activity_label: "approval",
       last_used_at: Math.floor((now - 2 * 60 * min) / 1000),
       last_checked_at: new Date(now - 26 * 60 * min).toISOString(),
       cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: null },
@@ -85,6 +89,27 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   const delay = opts.delayMs ?? 5
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
   const emitApprovals = (id = accountId) => emit({ event: "approvals", data: { account_id: id, pending: approvalsByAccount[id] ?? [] } })
+  // Keep the fake account rows' working/status fields in step with what
+  // happens, like the real bridge's account_status events.
+  const syncApprovalRow = (id: string) => {
+    const row = accounts.find((a) => a.id === id)
+    if (!row) return
+    const n = (approvalsByAccount[id] ?? []).length
+    row.approvals = row.pending_approvals = n
+    row.activity = n > 0 ? "approval" : row.working ? "working" : "idle"
+    row.activity_label = row.activity
+    row.last_activity_at = Date.now()
+  }
+  const emitStatus = (id: string) => {
+    const row = accounts.find((a) => a.id === id)
+    if (!row) return
+    emit({ event: "account_status", data: {
+      account_id: id, connection: row.connection, thinking: row.thinking,
+      working: row.working, working_since: row.working_since,
+      last_activity_at: row.last_activity_at, activity: row.activity,
+      activity_label: row.activity_label, approvals: row.approvals,
+      pending_approvals: row.pending_approvals, unread: row.unread } })
+  }
   const key = () => active ?? "main"
   let authed = !opts.authFails
   let failSend = opts.failFirstSend
@@ -115,7 +140,9 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           byAccount[id] = fakeData()
           approvalsByAccount[id] = []
           accounts.push({ id, label: params.label, status: "unknown", connection: "auth_needed", has_cookies: false,
-            identity_name: null, vm_id: null, unread: 0, approvals: 0, thinking: false,
+            identity_name: null, vm_id: null, unread: 0, approvals: 0, pending_approvals: 0,
+            thinking: false, working: false, working_since: null, last_activity_at: null,
+            activity: "auth", activity_label: "sign-in needed",
             last_used_at: null, last_checked_at: null, cookie_expires_at: null, usage_percent: null })
         }
         return { account: accounts.find((a) => a.id === id), accounts, active_account_id: accountId }
@@ -187,7 +214,8 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         // Expired/never-connected accounts whose login is in Chrome get refreshed.
         for (const row of accounts) {
           if (row.has_cookies === false) {
-            Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
+            Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online",
+              ...(row.working || row.pending_approvals ? {} : { activity: "idle", activity_label: "idle" }) })
             updated.push({ browser: "chrome", profile: "Profile 4", vm_id: row.vm_id,
               identity_name: row.identity_name ?? null, id: row.id, label: row.label })
           }
@@ -196,7 +224,8 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           authed = true
           const row = accounts[0]
           if (row) {
-            Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online" })
+            Object.assign(row, { has_cookies: true, status: "signed_in", connection: "online",
+              ...(row.working || row.pending_approvals ? {} : { activity: "idle", activity_label: "idle" }) })
             updated.push({ browser: "chrome", profile: "Profile 4", vm_id: row.vm_id,
               identity_name: row.identity_name ?? null, id: row.id, label: row.label })
           }
@@ -205,7 +234,9 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
           byAccount.research = fakeData()
           approvalsByAccount.research = []
           accounts.push({ id: "research", label: "Research", status: "signed_in", connection: "online", has_cookies: true,
-            identity_name: "Research Muse", vm_id: "vm-research", unread: 0, approvals: 0, thinking: false,
+            identity_name: "Research Muse", vm_id: "vm-research", unread: 0, approvals: 0, pending_approvals: 0,
+            thinking: true, working: true, working_since: Date.now() - 2 * min - 10_000,
+            last_activity_at: Date.now(), activity: "working", activity_label: "working",
             last_used_at: null, last_checked_at: Math.floor(now / 1000),
             cookie_expires_at: Math.floor(now / 1000) + 90 * 24 * 3600, usage_percent: 86 })
           imported.push({ browser: "chrome", profile: "Profile 7", vm_id: "vm-research",
@@ -240,8 +271,16 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         const id = `assistant-${++seq}`
         const replySeq = seq
         setTimeout(() => {
+          const row = accounts.find((a) => a.id === acct)
+          if (row) {
+            if (!row.working) row.working_since = Date.now()
+            Object.assign(row, { thinking: true, working: true, last_activity_at: Date.now(),
+              activity: row.pending_approvals ? "approval" : "working" })
+            row.activity_label = row.activity
+          }
           emit({ event: "message", data: { account_id: acct, session_id: sid, message: user } })
-          emit({ event: "thinking", data: { account_id: acct, session_id: sid, since_ms: Date.now() } })
+          emit({ event: "thinking", data: { account_id: acct, session_id: sid, since_ms: row?.working_since ?? Date.now() } })
+          emitStatus(acct)
         }, delay)
         const words = reply.split(/(?<= )/)
         let acc = ""
@@ -255,8 +294,14 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         setTimeout(() => {
           const final = { ...msg(replySeq, "assistant", reply, 0), id, at_ms: Date.now() }
           ;((byAccount[acct] ?? data()).messages[sid ?? "main"] ??= []).push(final)
+          const row = accounts.find((a) => a.id === acct)
+          if (row) Object.assign(row, { thinking: false, working: false, working_since: null,
+            last_activity_at: Date.now(),
+            activity: row.pending_approvals ? "approval" : "idle",
+            activity_label: row.pending_approvals ? "approval" : "idle" })
           emit({ event: "message", data: { account_id: acct, session_id: sid, message: final } })
           emit({ event: "idle", data: { account_id: acct, session_id: sid, replied: true } })
+          emitStatus(acct)
         }, delay * 3 + step * (words.length + 1))
         return { sent: true, baseline: replySeq - 2 }
       }
@@ -331,6 +376,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         const rows = approvals()
         const i = rows.findIndex((a) => a.id === params.id)
         if (i >= 0) rows.splice(i, 1)
+        syncApprovalRow(acct)
         emitApprovals(acct)
         return { ok: true }
       }
@@ -368,6 +414,7 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
     setApprovals(rows: any[], id = "personal") {
       const list = approvalsByAccount[id] ?? (approvalsByAccount[id] = [])
       list.splice(0, list.length, ...rows)
+      syncApprovalRow(id)
       emitApprovals(id)
     },
     send(line) {

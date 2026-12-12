@@ -2,7 +2,7 @@ import { ATTACH_MAX_COUNT, attachmentFromBytes, imagePathFromPaste, mimeFromName
 import { Bridge, BridgeError } from "./bridge"
 import { readClipboardImage } from "./clipboard"
 import { sortTasks, usageDetail } from "./format"
-import type { Account, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, Task, TaskRun } from "./protocol"
+import type { Account, AccountActivity, Approval, ApprovalOption, Chat, ChromeSyncSummary, Events, Message, Methods, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type AccountNotice, type DetailBody, type Overlay, type Pending, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -184,10 +184,147 @@ export class Controller {
     this.store.set((s) => ({
       accounts: accounts.map((a) => {
         const old = s.accounts.find((x) => x.id === a.id)
-        return { ...old, ...a, active: a.id === (activeId ?? s.activeAccountId) }
+        const merged: Account = { ...old, ...a, active: a.id === (activeId ?? s.activeAccountId) }
+        // Keep the two approval counts in step whichever one arrived.
+        const pending = a.pending_approvals ?? a.approvals
+        if (pending !== undefined) merged.approvals = merged.pending_approvals = pending
+        // A row that stopped working must not keep a stale start time
+        // from the merge; a working row without one starts counting now
+        // (or keeps the start we already knew).
+        if (merged.working === false ||
+            (merged.activity && ["idle", "offline", "auth", "connecting"].includes(merged.activity))) {
+          if (a.working_since === undefined) merged.working_since = null
+        } else if (merged.working && !merged.working_since) {
+          merged.working_since = old?.working_since ?? Date.now()
+        }
+        if (a.activity && a.activity !== old?.activity && a.activity_label === undefined) {
+          merged.activity_label = a.activity
+        }
+        return merged
       }),
       ...(activeId ? { activeAccountId: activeId } : {}),
     }))
+  }
+
+  private accountRow(id: string): Account | undefined {
+    return this.s.accounts.find((a) => a.id === id)
+  }
+
+  /** Mark an account mid-turn without resetting when the work began:
+   *  draft/thinking events repeat for one turn, and the sidebar counts
+   *  from the first sign of it. Tool/browser/approval flavour and a
+   *  custom bridge label survive a plain draft. */
+  private markWorking(id: string, opts: { since?: number; at?: number; activity?: AccountActivity; label?: string } = {}) {
+    const row = this.accountRow(id)
+    if (!row) return
+    const at = opts.at ?? Date.now()
+    const pending = row.pending_approvals ?? row.approvals ?? 0
+    const keep = row.activity === "tool" || row.activity === "browser" || row.activity === "approval"
+      ? row.activity : undefined
+    const activity = pending > 0 ? "approval" : opts.activity ?? keep ?? "working"
+    const known = row.working || row.thinking ? row.working_since : null
+    const since = known && opts.since ? Math.min(known, opts.since) : known ?? opts.since ?? at
+    this.patchAccount(id, {
+      thinking: true, working: true, working_since: since,
+      last_activity_at: Math.max(row.last_activity_at ?? 0, at),
+      activity,
+      activity_label: opts.label ?? (activity === row.activity ? row.activity_label : activity),
+    })
+  }
+
+  /** Work finished: clear the clock. A pending approval or a dead
+   *  connection still outranks plain idle in what the row shows. */
+  private markIdle(id: string, at = Date.now()) {
+    const row = this.accountRow(id)
+    if (!row) return
+    const pending = row.pending_approvals ?? row.approvals ?? 0
+    const activity: AccountActivity = row.connection === "auth_needed" ? "auth"
+      : row.connection === "offline" ? "offline"
+      : row.connection === "connecting" ? "connecting"
+      : pending > 0 ? "approval"
+      : row.has_cookies === false ? "auth" : "idle"
+    this.patchAccount(id, {
+      thinking: false, working: false, working_since: null,
+      last_activity_at: Math.max(row.last_activity_at ?? 0, at),
+      activity, activity_label: activity,
+    })
+  }
+
+  /** Approval count changed. Arriving approvals flip the row to
+   *  "⚠ approval" but keep the working clock (the turn is blocked, not
+   *  done); clearing them falls back to working or idle. */
+  private patchApprovals(id: string, count: number) {
+    const row = this.accountRow(id)
+    if (!row) return
+    if (count > 0) {
+      // A dead connection still outranks the approval in the row, the
+      // same priority the bridge reports.
+      const activity: AccountActivity = row.connection === "auth_needed" ? "auth"
+        : row.connection === "offline" ? "offline"
+        : row.connection === "connecting" ? "connecting" : "approval"
+      this.patchAccount(id, {
+        approvals: count, pending_approvals: count,
+        activity, activity_label: activity,
+        last_activity_at: Date.now(),
+      })
+      return
+    }
+    const activity: AccountActivity = row.connection === "auth_needed" ? "auth"
+      : row.connection === "offline" ? "offline"
+      : row.connection === "connecting" ? "connecting"
+      : row.working || row.thinking
+        ? (row.activity === "tool" || row.activity === "browser" ? row.activity : "working")
+        : row.has_cookies === false ? "auth" : "idle"
+    this.patchAccount(id, {
+      approvals: 0, pending_approvals: 0, activity,
+      activity_label: activity === row.activity ? row.activity_label : activity,
+      ...(activity === "working" || activity === "tool" || activity === "browser"
+        ? {} : { working_since: null }),
+    })
+  }
+
+  /** The bridge's authoritative status snapshot for one account. Fields
+   *  it omits keep their local value; working_since only moves when the
+   *  bridge says so, and clears when the work is over. */
+  private applyAccountStatus(d: Events["account_status"]) {
+    const row = this.accountRow(d.account_id)
+    if (!row) return
+    const now = Date.now()
+    const pending = d.pending_approvals ?? d.approvals ?? row.pending_approvals ?? row.approvals ?? 0
+    const connection = d.connection ?? row.connection
+    const patch: Partial<Account> = { last_activity_at: d.last_activity_at ?? row.last_activity_at ?? now }
+    if (d.connection) {
+      patch.connection = d.connection
+      if (d.connection === "online") patch.status = "signed_in"
+      else if (d.connection === "auth_needed") patch.status = "signed_out"
+    }
+    if (d.pending_approvals !== undefined || d.approvals !== undefined) {
+      patch.approvals = patch.pending_approvals = pending
+    }
+    if (d.unread !== undefined) patch.unread = d.unread
+    const stopped = d.activity === "idle" || d.activity === "offline" ||
+      d.activity === "auth" || d.activity === "connecting"
+    const working = d.working ?? (stopped ? false
+      : d.activity ? true : row.working ?? row.thinking ?? false)
+    patch.working = working
+    patch.thinking = d.thinking ?? (working ? true : stopped || d.working === false ? false : row.thinking ?? false)
+    const activity: AccountActivity = d.activity ??
+      (connection === "auth_needed" ? "auth"
+        : connection === "offline" ? "offline"
+        : connection === "connecting" ? "connecting"
+        : pending > 0 ? "approval"
+        : working
+          ? (row.activity === "tool" || row.activity === "browser" ? row.activity : "working")
+          : "idle")
+    patch.activity = activity
+    patch.activity_label = d.activity_label ?? (activity === row.activity ? row.activity_label : activity)
+    patch.working_since = !working && activity !== "approval" ? null
+      : d.working_since ?? (row.working || row.thinking ? row.working_since : null) ??
+        patch.last_activity_at ?? now
+    this.patchAccount(d.account_id, patch)
+    if (d.connection && this.isFocused(d.account_id)) {
+      this.store.set({ connection: d.connection })
+    }
   }
 
   constructor(
@@ -210,8 +347,19 @@ export class Controller {
       })),
       b.on("connection", (d) => {
         if (d.account_id) {
+          const row = this.accountRow(d.account_id)
+          const pending = row?.pending_approvals ?? row?.approvals ?? 0
+          const activity: AccountActivity = d.state === "auth_needed" ? "auth"
+            : d.state === "offline" ? "offline"
+            : d.state === "connecting" ? "connecting"
+            : pending > 0 ? "approval"
+            : row?.working || row?.thinking
+              ? (row.activity === "tool" || row.activity === "browser" ? row.activity : "working")
+              : "idle"
           this.patchAccount(d.account_id, {
             connection: d.state, connection_detail: d.detail ?? null,
+            activity,
+            activity_label: activity === row?.activity ? row.activity_label : activity,
             // Only online/auth_needed say anything about sign-in; spreading
             // `status: undefined` for connecting/offline would erase it.
             ...(d.state === "online" ? { status: "signed_in" as const }
@@ -247,6 +395,18 @@ export class Controller {
             pending: this.reconcileOnce(s.pending, [d.message], accountId, d.session_id ?? null),
           }))
         }
+        // Account status follows the message whoever is looking: a user
+        // message or a streaming reply means work, a landed final reply
+        // means idle again (push/widget cards say nothing either way).
+        const at = d.message.at_ms || Date.now()
+        if (d.message.role === "user" || (d.message.role === "assistant" && !d.message.final)) {
+          this.markWorking(accountId, { since: at, at })
+        } else if (d.message.role === "assistant" && d.message.final &&
+                   !d.message.push && !d.message.widget) {
+          this.markIdle(accountId, at)
+        } else {
+          this.patchAccount(accountId, { last_activity_at: at })
+        }
         if (!this.isFocused(d.account_id)) {
           const row = this.s.accounts.find((a) => a.id === d.account_id)
           const replyLanded = d.message.role === "assistant" && !d.message.push && !d.message.widget
@@ -257,7 +417,7 @@ export class Controller {
             ...(replyLanded ? { draft: null, thinkingSince: null, awaiting: false } : {}),
           }))
           if (d.message.role === "assistant" && d.message.final && !d.message.widget) {
-            this.patchAccount(d.account_id!, { unread: (row?.unread ?? 0) + 1, thinking: false })
+            this.patchAccount(d.account_id!, { unread: (row?.unread ?? 0) + 1 })
             this.toast(`${this.accountLabel(d.account_id)} replied`, "success")
           }
           return
@@ -266,8 +426,10 @@ export class Controller {
         this.receive(d.message)
       }),
       b.on("draft", (d) => {
+        // Repeated drafts keep the original working_since (markWorking).
+        this.markWorking(d.account_id ?? this.s.activeAccountId,
+          { at: d.message.at_ms || Date.now() })
         if (!this.isFocused(d.account_id)) {
-          this.patchAccount(d.account_id!, { thinking: true })
           this.patchSnapshot(d.account_id!, d.session_id, () => ({
             draft: d.message, thinkingSince: null, awaiting: true,
           }))
@@ -277,18 +439,19 @@ export class Controller {
         this.store.set({ draft: d.message, thinkingSince: null })
       }),
       b.on("thinking", (d) => {
-        if (!this.isFocused(d.account_id)) {
-          this.patchAccount(d.account_id!, { thinking: true })
-          return
-        }
+        this.markWorking(d.account_id ?? this.s.activeAccountId,
+          { since: d.since_ms || Date.now() })
+        if (!this.isFocused(d.account_id)) return
         if (!this.isActive(d.session_id)) return
-        this.store.set({ thinkingSince: d.since_ms || Date.now(), awaiting: true })
+        const since = d.since_ms || Date.now()
+        this.store.set((s) => ({
+          thinkingSince: s.thinkingSince ? Math.min(s.thinkingSince, since) : since,
+          awaiting: true,
+        }))
       }),
       b.on("idle", (d) => {
-        if (!this.isFocused(d.account_id)) {
-          this.patchAccount(d.account_id!, { thinking: false })
-          return
-        }
+        this.markIdle(d.account_id ?? this.s.activeAccountId)
+        if (!this.isFocused(d.account_id)) return
         if (!this.isActive(d.session_id)) return
         const hadDraft = this.s.draft
         this.store.set({ awaiting: false, thinkingSince: null, draft: null })
@@ -336,7 +499,7 @@ export class Controller {
         const pending = Array.isArray(d.pending) ? d.pending : []
         const accountId = d.account_id ?? this.s.activeAccountId
         const before = this.s.approvals.filter((a) => (a.account_id ?? this.s.activeAccountId) === accountId).length
-        this.patchAccount(accountId, { approvals: pending.length })
+        this.patchApprovals(accountId, pending.length)
         // Approvals aggregate across accounts; only the focused account
         // pops the picker, background ones badge + toast.
         this.applyApprovals(pending, accountId, this.isFocused(accountId))
@@ -344,6 +507,7 @@ export class Controller {
           this.toast(`${this.accountLabel(accountId)} needs approval`, "info")
         }
       }),
+      b.on("account_status", (d) => this.applyAccountStatus(d)),
       b.on("voice_call", (d) => this.onVoiceCall(d)),
       b.on("log", (d) => {
         // A never-connected account's "no cookies" log is covered by its
@@ -840,7 +1004,9 @@ export class Controller {
       accounts: [...s.accounts, {
         id: pendingId, label: clean, status: "unknown" as const,
         connection: "connecting" as const, has_cookies: false,
-        unread: 0, approvals: 0, thinking: false, active: false,
+        unread: 0, approvals: 0, pending_approvals: 0, thinking: false,
+        working: false, working_since: null, activity: "connecting" as const,
+        activity_label: "connecting", active: false,
       }],
     }))
     this.toast(`Adding account "${clean}"…`, "info")
@@ -1209,6 +1375,7 @@ export class Controller {
       : this.s.messages.reduce((max, m) => Math.max(max, m.seq || 0), 0)
     const key = `p${Date.now()}${Math.random()}`
     const atMs = Date.now()
+    const wasWorking = !!(this.accountRow(accountId)?.working || this.accountRow(accountId)?.thinking)
     this.store.set((s) => ({
       ...(fromComposer ? { quote: null } : {}),
       pending: [...s.pending, {
@@ -1221,6 +1388,9 @@ export class Controller {
       thinkingSince: atMs,
       awaiting: true,
     }))
+    // The row shows working from the send, not from the first draft;
+    // an already-working account keeps its original start.
+    this.markWorking(accountId, { since: atMs, at: atMs })
     const stillHere = () => this.s.activeAccountId === accountId &&
       (this.s.chat.session_id ?? null) === sessionId
     try {
@@ -1247,15 +1417,17 @@ export class Controller {
           known, accountId, sessionId, true),
       }))
     } catch (e) {
+      let othersWaiting = false
       this.store.set((s) => {
         const pending = s.pending.map((p) => (p.key === key ? { ...p, failed: true, sent: false } : p))
-        const othersWaiting = pending.some((p) => p.key !== key && !p.failed &&
+        othersWaiting = pending.some((p) => p.key !== key && !p.failed &&
           p.account_id === accountId && (p.session_id ?? null) === sessionId)
         return {
           pending,
           ...(stillHere() && !othersWaiting ? { thinkingSince: null, awaiting: false } : {}),
         }
       })
+      if (!wasWorking && !othersWaiting) this.markIdle(accountId)
       if (e instanceof BridgeError && e.kind === "auth") {
         if (stillHere()) this.askConnect(accountId)
         else this.toast(`${this.accountLabel(accountId)}: sign-in expired`, "error")
@@ -1340,7 +1512,9 @@ export class Controller {
   async refreshApprovals() {
     try {
       const res = await this.request("approvals", {})
-      this.applyApprovals(Array.isArray(res.pending) ? res.pending : [], this.s.activeAccountId)
+      const pending = Array.isArray(res.pending) ? res.pending : []
+      this.patchApprovals(this.s.activeAccountId, pending.length)
+      this.applyApprovals(pending, this.s.activeAccountId)
     } catch (e) {
       this.toast(`Could not refresh approvals: ${errText(e)}`, "error")
     }
@@ -1365,7 +1539,7 @@ export class Controller {
       this.store.set((s) => ({ approvals: s.approvals.filter((x) => x !== a) }))
       if (a.account_id) {
         const left = this.s.approvals.filter((x) => x.account_id === a.account_id).length
-        this.patchAccount(a.account_id, { approvals: left })
+        this.patchApprovals(a.account_id, left)
       }
       this.toast(option.kind.startsWith("allow") ? "Approved" : "Denied", "success")
     } catch (e) {

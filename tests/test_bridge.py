@@ -482,7 +482,9 @@ class ErrorKindTest(unittest.TestCase):
         gw.fail = AuthError("expired")
         err = self.call(b, "sessions")["error"]
         self.assertEqual(err["kind"], "auth")
-        self.assertEqual(events[-1], ("connection", {"state": "auth_needed", "detail": "expired"}))
+        self.assertEqual(events[-2], ("connection", {"state": "auth_needed", "detail": "expired"}))
+        self.assertEqual(events[-1][0], "account_status")
+        self.assertEqual(events[-1][1]["activity"], "auth")
 
     def test_auth_on_connect(self):
         def boom(cfg):
@@ -578,7 +580,12 @@ class PollingTest(unittest.TestCase):
         self.gw.events[-1] = ev(3, text="Hello world")
         self.advance(8)
         self.assertEqual([n for n in names(self.events) if n != "unread"],
-                         ["draft", "draft", "message"])
+                         ["draft", "account_status", "draft", "message",
+                          "account_status", "account_status"])
+        statuses = [d for n, d in self.events if n == "account_status"]
+        self.assertEqual([d["activity"] for d in statuses],
+                         ["working", "idle", "idle"])
+        self.assertEqual(statuses[-1]["unread"], 2)
         final = [d for n, d in self.events if n == "message"][0]
         self.assertEqual(final["message"]["text"], "Hello world")
 
@@ -615,7 +622,9 @@ class PollingTest(unittest.TestCase):
         self.advance(9)
         self.assertNotIn("idle", names(self.events))
         self.advance(1.01)
-        self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": True}))
+        self.assertEqual(self.events[-2], ("idle", {"session_id": None, "replied": True}))
+        self.assertEqual(self.events[-1][0], "account_status")
+        self.assertFalse(self.events[-1][1]["working"])
         polls = sum(1 for m, _ in self.gw.calls if m == "chat.history")
         self.advance(1)
         self.assertEqual(sum(1 for m, _ in self.gw.calls if m == "chat.history"), polls)
@@ -640,7 +649,8 @@ class PollingTest(unittest.TestCase):
             self.b.tick()
         self.assertNotIn("idle", names(self.events))
         self.advance(1)
-        self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": False}))
+        self.assertEqual(self.events[-2], ("idle", {"session_id": None, "replied": False}))
+        self.assertEqual(self.events[-1][1]["activity"], "idle")
 
     def test_final_assistant_quote_finishes_a_send(self):
         self.b.dispatch("send", {"text": "hi"})
@@ -651,7 +661,8 @@ class PollingTest(unittest.TestCase):
         message = next(d["message"] for n, d in self.events if n == "message")
         self.assertEqual((message["push"], message["reply_to"]), (False, "user-msg-1"))
         self.advance(10.01)
-        self.assertEqual(self.events[-1], ("idle", {"session_id": None, "replied": True}))
+        self.assertEqual(self.events[-2], ("idle", {"session_id": None, "replied": True}))
+        self.assertEqual(self.events[-1][1]["activity"], "idle")
 
     def test_unread_every_30s(self):
         for _ in range(8):
@@ -665,7 +676,8 @@ class PollingTest(unittest.TestCase):
         self.advance(8)
         self.assertNotIn("connection", names(self.events))
         self.advance(8)
-        self.assertEqual(self.events[-1][1]["state"], "offline")
+        self.assertEqual(self.events[-2][1]["state"], "offline")
+        self.assertEqual(self.events[-1][1]["activity"], "offline")
         self.gw.fail = None
         self.advance(2)
         states = [d["state"] for n, d in self.events if n == "connection"]
@@ -685,7 +697,8 @@ class PollingTest(unittest.TestCase):
     def test_auth_failure_stops_polling(self):
         self.gw.fail = AuthError("expired")
         self.advance(8)
-        self.assertEqual(self.events[-1][1]["state"], "auth_needed")
+        self.assertEqual(self.events[-2][1]["state"], "auth_needed")
+        self.assertEqual(self.events[-1][1]["activity"], "auth")
         calls = len(self.gw.calls)
         self.advance(60)
         self.assertEqual(len(self.gw.calls), calls)
@@ -716,6 +729,186 @@ class PollingTest(unittest.TestCase):
         self.advance(8)
         # 3 came back in the page above, so only 4 and 5 are new.
         self.assertEqual(self.messages(), [4, 5])
+
+
+class AccountStatusTest(unittest.TestCase):
+    def statuses(self, events):
+        return [d for n, d in events if n == "account_status"]
+
+    def test_row_fields_and_connection_priority(self):
+        b, gw, clock, events = make()
+        row = b.account_row()
+        self.assertEqual(
+            {k: row[k] for k in ("working", "thinking", "working_since",
+                                 "last_activity_at", "activity",
+                                 "activity_label", "pending_approvals",
+                                 "approvals", "unread")},
+            {"working": False, "thinking": False, "working_since": None,
+             "last_activity_at": None, "activity": "connecting",
+             "activity_label": "connecting", "pending_approvals": 0,
+             "approvals": 0, "unread": 0})
+        b.dispatch("connect", {})
+        row = b.account_row()
+        self.assertEqual((row["activity"], row["activity_label"]),
+                         ("idle", "idle"))
+        self.assertIsNotNone(row["last_activity_at"])
+        # A waiting approval does not outrank a lost connection/auth.
+        b.publish_approvals([{"id": "a1", "expires_at_ms": None}])
+        self.assertEqual(b.account_row()["activity"], "approval")
+        b.set_state("offline", "down")
+        self.assertEqual(b.account_row()["activity"], "offline")
+        b.set_state("auth_needed", "expired")
+        row = b.account_row()
+        self.assertEqual((row["activity"], row["activity_label"],
+                          row["pending_approvals"]),
+                         ("auth", "sign-in needed", 1))
+        self.assertEqual([d["activity"] for d in self.statuses(events)],
+                         ["connecting", "idle", "approval", "offline",
+                          "auth"])
+
+    def test_external_draft_is_working_until_final(self):
+        with patch("muse_cli.bridge.time.time", return_value=1_800_000_000.0):
+            b, gw, clock, events = make()
+            started = 1_800_000_000_000 - 120_000
+            gw.events = [ev(1, role="user", at=started - 1000),
+                         ev(2, status=None, text="half", at=started)]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            row = b.account_row()
+            self.assertTrue(row["working"])
+            self.assertTrue(row["thinking"])
+            self.assertEqual(row["working_since"], started)
+            self.assertEqual(row["activity"], "working")
+            self.assertEqual(row["last_activity_at"], 1_800_000_000_000)
+            events.clear()
+            # Polling the same draft neither re-emits draft nor status.
+            clock.t += 8
+            b.tick()
+            self.assertEqual(events, [])
+            gw.events[-1] = ev(2, text="done", at=started + 1000)
+            clock.t += 8
+            b.tick()
+            self.assertEqual(names(events), ["message", "account_status"])
+            self.assertFalse(events[-1][1]["working"])
+            self.assertIsNone(events[-1][1]["working_since"])
+            self.assertEqual(b.account_row()["activity"], "idle")
+
+    def test_send_working_since_and_idle_transition(self):
+        with patch("muse_cli.bridge.time.time", return_value=1_800_000_000.0):
+            b, gw, clock, events = make()
+            gw.events = [ev(1, at=1_799_999_000_000)]
+            b.dispatch("connect", {})
+            b.dispatch("open", {"session_id": None})
+            events.clear()
+            b.dispatch("send", {"text": "hi"})
+            row = b.account_row()
+            self.assertTrue(row["working"])
+            self.assertEqual(row["working_since"], 1_800_000_000_000)
+            self.assertEqual([d["activity"] for d in self.statuses(events)],
+                             ["working"])
+            gw.events.append(ev(2, text="reply", at=1_800_000_000_000))
+            clock.t += 1
+            b.tick()
+            # Final reply alone does not end a send; idle (quiet) does.
+            self.assertTrue(b.account_row()["working"])
+            clock.t += 10.01
+            b.tick()
+            self.assertEqual(names(events)[-2:], ["idle", "account_status"])
+            self.assertFalse(b.account_row()["working"])
+
+    def test_approval_outranks_working_and_publish_dedupes(self):
+        b, gw, clock, events = make()
+        gw.events = [ev(1, status=None, text="half")]
+        b.dispatch("connect", {})
+        b.dispatch("open", {"session_id": None})
+        events.clear()
+        rows = [{"id": "a1", "expires_at_ms": None}]
+        b.publish_approvals(rows)
+        b.publish_approvals(list(rows))
+        self.assertEqual(names(events), ["approvals", "account_status"])
+        row = b.account_row()
+        self.assertTrue(row["working"])
+        self.assertEqual((row["activity"], row["activity_label"],
+                          row["pending_approvals"], row["approvals"]),
+                         ("approval", "waiting approval", 1, 1))
+        b.publish_approvals([])
+        self.assertEqual(b.account_row()["activity"], "working")
+
+    def test_browser_and_tool_cards_only_when_shown(self):
+        b, gw, clock, events = make()
+        b.dispatch("connect", {})
+        b.dispatch("open", {"session_id": None})
+        events.clear()
+        gw.events.append(widget(
+            3, "browser_task", text="Book a table",
+            data={"display_state": "running",
+                  "current_site": {"domain": "example.com"}}))
+        clock.t += 8
+        b.tick()
+        row = b.account_row()
+        self.assertTrue(row["working"])
+        self.assertEqual((row["activity"], row["activity_label"]),
+                         ("browser", "browser task"))
+        gw.events.append(widget(
+            4, "browser_task", text="Book a table", wid="w3",
+            data={"display_state": "completed",
+                  "current_site": {"domain": "example.com"}}))
+        clock.t += 8
+        b.tick()
+        self.assertEqual(b.account_row()["activity"], "idle")
+        self.assertFalse(b.account_row()["working"])
+        gw.events.append(widget(
+            5, "tool_call", text="Running tool: search",
+            data={"status": "running"}))
+        clock.t += 8
+        b.tick()
+        row = b.account_row()
+        self.assertEqual((row["activity"], row["activity_label"]),
+                         ("tool", "running tool"))
+        # A finished/unknown card is not evidence of work.
+        gw.events.append(widget(6, "external_link", text="[Docs](https://e.com)",
+                                data={"url": "https://e.com"}))
+        clock.t += 8
+        b.tick()
+        self.assertEqual(b.account_row()["activity"], "idle")
+
+    def test_older_history_draft_is_not_current_work(self):
+        b, gw, clock, events = make()
+        gw.events = [ev(1), ev(2, status=None, text="old draft"), ev(3),
+                     ev(4), ev(5)]
+        b.dispatch("connect", {})
+        b.dispatch("open", {"session_id": None, "limit": 2})
+        self.assertEqual(b.account_row()["activity"], "idle")
+        b.dispatch("history", {"limit": 2, "before_seq": 4})
+        self.assertFalse(b.account_row()["working"])
+        self.assertEqual(b.account_row()["activity"], "idle")
+
+    def test_statusless_card_only_names_latest_work(self):
+        b, gw, clock, events = make()
+        gw.events = [ev(1), widget(2, "browser_task", text="Book a table",
+                                   data={"current_site": {"domain": "e.com"}})]
+        b.dispatch("connect", {})
+        b.dispatch("open", {"session_id": None})
+        # No status: not evidence of work on its own.
+        self.assertEqual(b.account_row()["activity"], "idle")
+        b.dispatch("send", {"text": "hi"})
+        self.assertEqual(b.account_row()["activity"], "browser")
+        gw.events.append(ev(3, role="user", text="hi"))
+        clock.t += 1
+        b.tick()
+        # A newer message supersedes the old card.
+        self.assertEqual(b.account_row()["activity"], "working")
+
+    def test_unread_status_event_dedupes(self):
+        b, gw, clock, events = make()
+        b.dispatch("connect", {})
+        events.clear()
+        b.poll_unread()
+        b.poll_unread()
+        self.assertEqual(names(events),
+                         ["unread", "account_status", "unread"])
+        self.assertEqual(events[1][1]["unread"], 2)
+        self.assertEqual(b.account_row()["unread"], 2)
 
 
 class SwitchCacheTest(unittest.TestCase):
@@ -974,6 +1167,73 @@ class DemoBridgeTest(unittest.TestCase):
 
 
 class DemoWorldTest(unittest.TestCase):
+    def test_demo_account_rows_show_idle_approval_and_working(self):
+        rows = {}
+        for account in demo.DEMO_ACCOUNTS:
+            backend = demo.DemoBackend(
+                lambda name, data: None, speed=100,
+                account_id=account["id"], account_label=account["label"],
+                variant=account["variant"])
+            rows[account["id"]] = backend.account_row()
+        self.assertEqual(rows["personal"]["activity"], "idle")
+        self.assertFalse(rows["personal"]["working"])
+        self.assertEqual(rows["work"]["activity"], "approval")
+        self.assertEqual(rows["work"]["activity_label"], "waiting approval")
+        self.assertEqual(rows["work"]["pending_approvals"], 1)
+        self.assertEqual(rows["work"]["approvals"], 1)
+        research = rows["research"]
+        self.assertTrue(research["working"])
+        self.assertTrue(research["thinking"])
+        self.assertEqual(research["activity"], "working")
+        age = time.time() * 1000 - research["working_since"]
+        self.assertTrue(110_000 <= age <= 130_000, age)
+        for row in rows.values():
+            self.assertIsNotNone(row["last_activity_at"])
+
+    def test_demo_research_poll_keeps_working_then_send_idles(self):
+        events = []
+        b = demo.DemoBackend(lambda name, data: events.append((name, data)),
+                             speed=100, account_id="research",
+                             account_label="Research", variant="research")
+        b.dispatch("connect", {})
+        opened = b.dispatch("open", {"session_id": None})
+        self.assertFalse(opened["messages"][-1]["final"])
+        self.assertTrue(b.account_row()["working"])
+        # Polling the same unfinished draft keeps working, no spam.
+        events.clear()
+        b.next_poll = b.clock()
+        b.tick()
+        self.assertTrue(b.account_row()["working"])
+        self.assertNotIn("account_status", names(events))
+        # A new send supersedes the seeded draft; idle clears working.
+        b.dispatch("send", {"text": "plan my week"})
+        deadline = time.time() + 5
+        while "idle" not in names(events) and time.time() < deadline:
+            b.next_poll = b.clock()
+            b.tick()
+            time.sleep(0.005)
+        self.assertIn("idle", names(events))
+        row = b.account_row()
+        self.assertFalse(row["working"])
+        self.assertEqual(row["activity"], "idle")
+
+    def test_demo_work_approval_survives_poll_until_decided(self):
+        b = demo.DemoBackend(lambda name, data: None, speed=100,
+                             account_id="work", account_label="Work",
+                             variant="work")
+        b.dispatch("connect", {})
+        b.poll_approvals()
+        row = b.account_row()
+        self.assertEqual((row["activity"], row["pending_approvals"]),
+                         ("approval", 1))
+        approval_id = b.approvals_rows[0]["id"]
+        b.dispatch("approval_decide",
+                   {"id": approval_id, "decision": "deny", "revision": 1})
+        b.poll_approvals()
+        row = b.account_row()
+        self.assertEqual((row["activity"], row["pending_approvals"]),
+                         ("idle", 0))
+
     def test_demo_dictation_stays_offline(self):
         events = []
         b = demo.DemoBackend(lambda name, data: events.append((name, data)))
@@ -1556,8 +1816,9 @@ class ApprovalTest(unittest.TestCase):
             {"approval_id": "a1", "status": "pending", "host": "h", "requested_at_ms": 1}]}
         b.poll_approvals()
         self.assertEqual(b.approval_failures, 0)
-        self.assertEqual(events[-1][0], "approvals")
-        self.assertEqual(events[-1][1]["pending"][0]["id"], "a1")
+        self.assertEqual(events[-2][0], "approvals")
+        self.assertEqual(events[-2][1]["pending"][0]["id"], "a1")
+        self.assertEqual(events[-1][1]["activity"], "approval")
 
     def test_known_deadlines_expire_in_backoff_and_offline(self):
         for disconnect in (False, True):
@@ -1578,8 +1839,9 @@ class ApprovalTest(unittest.TestCase):
                 clock.t += 3
                 wall.return_value += 3
                 b.tick()
-                self.assertEqual(events[-1][0], "approvals")
-                self.assertEqual([r["id"] for r in events[-1][1]["pending"]], ["later", "no-deadline"])
+                self.assertEqual(events[-2][0], "approvals")
+                self.assertEqual([r["id"] for r in events[-2][1]["pending"]], ["later", "no-deadline"])
+                self.assertEqual(events[-1][1]["pending_approvals"], 2)
                 self.assertEqual(gw.calls, sentinel_calls)
 
     def test_expired_decision_is_not_sent_even_before_tick(self):

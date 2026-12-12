@@ -30,7 +30,8 @@ INSTRUCTIONS = (
     "You manage the user's muse.ai accounts through these tools. Each "
     "account is a separate personal Muse with its own memory, chats, mail "
     "and approvals; never assume state carries between accounts. Start "
-    "with muse_status or muse_accounts to see every account, then "
+    "with muse_status or muse_accounts to see every account (working, "
+    "activity and pending approvals included), then "
     "muse_send (with wait_reply_seconds) to message one and read its "
     "reply, muse_history to catch up, and muse_approvals when a reply "
     "seems blocked. Sending and approval decisions act as the user: only "
@@ -76,14 +77,17 @@ def _tool(name, title, description, properties, required=(),
 TOOLS = [
     _tool("muse_status", "All accounts status",
           "Overview of every muse.ai account for monitoring: connection, "
-          "thinking, unread count, pending approvals, usage percent and "
-          "auto-approve policy. Call this first, and to poll whether any "
-          "account needs attention.",
+          "working/thinking with working_since, activity/activity_label, "
+          "last_activity_at, unread count, pending approvals, usage "
+          "percent and auto-approve policy, plus working/approval/idle "
+          "totals. Call this first, and to poll whether any account "
+          "needs attention.",
           {}, read_only=True),
     _tool("muse_accounts", "List accounts",
           "List every registered muse.ai account with id, label, identity, "
-          "sign-in status, connection, unread, approvals and cached usage "
-          "percent. Use the id or label in the other tools.",
+          "sign-in status, connection, working/activity, unread, pending "
+          "approvals and cached usage percent. Use the id or label in "
+          "the other tools.",
           {}, read_only=True),
     _tool("muse_sync_chrome", "Auto-import Chrome accounts",
           "Scan Chrome-family browser profiles for muse.ai logins and "
@@ -179,6 +183,109 @@ def _clean(value):
     return value
 
 
+_ACTIVITY_LABELS = {
+    "working": "working", "tool": "running tool",
+    "browser": "browser task", "approval": "waiting approval",
+    "idle": "idle", "offline": "offline", "auth": "sign-in needed",
+    "connecting": "connecting",
+}
+
+
+def _pending(row):
+    value = row.get("pending_approvals")
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        value = row.get("approvals")
+    return int(value) if isinstance(value, (int, float)) \
+        and not isinstance(value, bool) else 0
+
+
+def _is_working(row):
+    if isinstance(row.get("working"), bool):
+        return row["working"]
+    return bool(row.get("thinking")
+                or row.get("activity") in ("working", "tool", "browser"))
+
+
+def _is_idle(row):
+    if row.get("activity") == "idle":
+        return True
+    return (row.get("connection") == "online" and not _is_working(row)
+            and not _pending(row)
+            and row.get("activity") not in ("approval", "tool", "browser",
+                                            "working"))
+
+
+def _activity_label(row):
+    label = row.get("activity_label")
+    if isinstance(label, str) and label:
+        return label
+    if row.get("activity") in _ACTIVITY_LABELS:
+        return _ACTIVITY_LABELS[row["activity"]]
+    connection = row.get("connection")
+    if connection == "auth_needed":
+        return "sign-in needed"
+    if connection in ("offline", "connecting"):
+        return connection
+    if _pending(row):
+        return "waiting approval"
+    if _is_working(row):
+        return "working"
+    return "idle" if connection == "online" else (connection or "connecting")
+
+
+def _working_duration(row, now_ms):
+    since = row.get("working_since")
+    if not _is_working(row) or not isinstance(since, (int, float)) \
+            or isinstance(since, bool):
+        return None
+    seconds = max(0, int((now_ms - since) / 1000))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h" + (f" {minutes}m" if minutes else "")
+    days, hours = divmod(hours, 24)
+    return f"{days}d" + (f" {hours}h" if hours else "")
+
+
+def _totals(rows):
+    return {
+        "accounts": len(rows),
+        "online": sum(1 for r in rows if r.get("connection") == "online"),
+        "working": sum(1 for r in rows if _is_working(r)),
+        # Kept for compatibility; thinking is an alias of working.
+        "thinking": sum(1 for r in rows if (
+            r["thinking"] if isinstance(r.get("thinking"), bool)
+            else _is_working(r))),
+        "approval_accounts": sum(1 for r in rows if _pending(r)),
+        "approvals": sum(_pending(r) for r in rows),
+        "unread": sum(r.get("unread") or 0 for r in rows),
+        "idle": sum(1 for r in rows if _is_idle(r)),
+    }
+
+
+def _totals_line(totals):
+    return (f"{totals['working']} working · "
+            f"{totals['approval_accounts']} approval · "
+            f"{totals['idle']} idle")
+
+
+def _account_line(row, now_ms, include_status=False):
+    duration = _working_duration(row, now_ms)
+    activity = _activity_label(row) + (f" {duration}" if duration else "")
+    head = f"{row.get('label')} ({row.get('id')}"
+    if include_status:
+        head += f", {row.get('status')}"
+    return (f"{head}): {row.get('connection')}, {activity}"
+            f", unread {row.get('unread') or 0}"
+            f", approvals {_pending(row)}"
+            + (f", usage {row['usage_percent']}%"
+               if row.get("usage_percent") is not None else ""))
+
+
 class ToolError(Exception):
     pass
 
@@ -187,11 +294,12 @@ class McpServer:
     """Tools over a bridge Supervisor; transport-agnostic and testable."""
 
     def __init__(self, supervisor, poll_seconds=2.0, clock=time.monotonic,
-                 sleep=time.sleep):
+                 sleep=time.sleep, wall=time.time):
         self.sup = supervisor
         self.poll_seconds = poll_seconds
         self.clock = clock
         self.sleep = sleep
+        self.wall = wall
         self._tools = {t["name"]: t for t in TOOLS}
 
     # -- account / chat resolution -------------------------------------
@@ -285,33 +393,27 @@ class McpServer:
     def _t_status(self, args):
         data = self._accounts()
         rows = data["accounts"]
-        totals = {
-            "accounts": len(rows),
-            "online": sum(1 for r in rows if r.get("connection") == "online"),
-            "thinking": sum(1 for r in rows if r.get("thinking")),
-            "unread": sum(r.get("unread") or 0 for r in rows),
-            "approvals": sum(r.get("approvals") or 0 for r in rows),
-        }
-        lines = [f"{r.get('label')} ({r['id']}): {r.get('connection')}"
-                 + (" thinking" if r.get("thinking") else "")
-                 + f", unread {r.get('unread') or 0}"
-                 + f", approvals {r.get('approvals') or 0}"
-                 + (f", usage {r['usage_percent']}%"
-                    if r.get("usage_percent") is not None else "")
-                 for r in rows]
+        totals = _totals(rows)
+        now_ms = int(self.wall() * 1000)
+        lines = [_account_line(r, now_ms) for r in rows]
         return ({"accounts": rows,
                  "active_account_id": data.get("active_account_id"),
                  "totals": totals},
                 f"{totals['accounts']} account(s), {totals['online']} "
                 f"online, {totals['approvals']} approval(s) waiting.\n"
+                f"{_totals_line(totals)}\n"
                 + "\n".join(lines))
 
     def _t_accounts(self, args):
         data = self._accounts()
         rows = data["accounts"]
-        return (data, f"{len(rows)} account(s): "
-                + ", ".join(f"{r.get('label')} ({r['id']}, "
-                            f"{r.get('status')})" for r in rows))
+        totals = _totals(rows)
+        now_ms = int(self.wall() * 1000)
+        lines = [_account_line(r, now_ms, include_status=True)
+                 for r in rows]
+        return ({**data, "totals": totals},
+                f"{len(rows)} account(s):\n{_totals_line(totals)}\n"
+                + "\n".join(lines))
 
     def _t_sync_chrome(self, args):
         dry = args.get("dry_run", False)

@@ -14,7 +14,7 @@ import struct
 import time
 import zlib
 
-from .bridge import Backend, BadRequest, _str
+from .bridge import Backend, BadRequest, _str, normalize_approvals
 from .gateway import GatewayError
 
 MAIN = "demo-main"
@@ -235,6 +235,7 @@ class World:
         self.seq = 4100
         self.streams = []
         self.events = {}
+        self.working_draft = None
         now = int(wall() * 1000)
         self.sessions = [{"session_id": MAIN, "title": "Main chat", "is_primary": True,
                           "is_thread": False, "pinned": False, "archived": False,
@@ -254,6 +255,17 @@ class World:
                                               self.profile.get("unread", [])):
                 session["title"] = title
                 session["unread_count"] = unread
+        if self.variant == "research":
+            # Work started elsewhere ~2 minutes ago and still streaming:
+            # the account row shows working/working_since, and the normal
+            # poll keeps seeing this same unfinished draft.
+            text = ("Comparing the three papers side by side — checking "
+                    "which results actually replicate…")
+            self.working_draft = self._event(
+                MAIN, "assistant", text, now - 2 * MINUTE, status=None)
+            self.events[MAIN].append(self.working_draft)
+            self.sessions[0]["updated_at_ms"] = now - 2 * MINUTE
+            self.sessions[0]["snippet"] = text[:80]
         self.feed = self._feed(now)
         self.paused_tasks = {"demo-task-4"}
         self.next_session = 1
@@ -333,6 +345,15 @@ class World:
 
     def send(self, sid, text, reply_to=""):
         now = self.clock()
+        if self.working_draft is not None:
+            # A new send supersedes the seeded in-progress reply: finish
+            # it so poll/idle can clear working once the new reply lands.
+            draft = self.working_draft
+            draft["payload"]["status"] = "completed"
+            draft["display_text_updated_at_ms"] = int(self.wall() * 1000)
+            draft["payload"]["display_text_updated_at_ms"] = (
+                draft["display_text_updated_at_ms"])
+            self.working_draft = None
         ev = self._event(sid, "user", text, int(self.wall() * 1000), reply_to=reply_to)
         self.events[sid].append(ev)
         self._touch(sid, text)
@@ -740,6 +761,20 @@ class DemoBackend(Backend):
                          cfg={"node_id": f"demo-node-{account_id}", "cookies_file": "",
                               "account_id": account_id, "account_label": account_label},
                          account_id=account_id, account_label=account_label)
+        # Seed the three demo states so the account rows differ at a
+        # glance: Personal idle, Work waiting on its approval, Research
+        # working on the draft above. The real connect still emits
+        # connecting -> online; approval polls fetch this same card, and
+        # Research's tracker polls the same unfinished draft, so neither
+        # seed fights poll/idle.
+        self.state = ("online", None)
+        self._note_activity()
+        if variant == "work":
+            self.approvals_rows = normalize_approvals(
+                self.world.api_egress_approvals({}, {}),
+                int(time.time() * 1000))
+        elif variant == "research":
+            self.tracker.open(None, self.world.events[MAIN])
 
     def _connect(self, cfg):
         time.sleep(self.connect_delay)

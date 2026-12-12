@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -79,6 +80,42 @@ class DemoMcpTest(unittest.TestCase):
         self.assertTrue(messages)
         self.assertIn("seq", messages[-1])
 
+    def test_status_working_totals_and_summary(self):
+        deadline = time.time() + 5
+        while True:
+            result = call(self.server, "muse_status")
+            structured = result["structuredContent"]
+            if structured["totals"]["idle"] == 1 \
+                    and structured["totals"]["online"] == 3:
+                break
+            self.assertLess(time.time(), deadline, structured)
+            time.sleep(0.02)
+        totals = structured["totals"]
+        self.assertEqual(
+            {k: totals[k] for k in ("working", "thinking",
+                                    "approval_accounts", "approvals",
+                                    "idle")},
+            {"working": 1, "thinking": 1, "approval_accounts": 1,
+             "approvals": 1, "idle": 1})
+        rows = {r["id"]: r for r in structured["accounts"]}
+        self.assertEqual(rows["personal"]["activity"], "idle")
+        self.assertEqual(rows["work"]["activity"], "approval")
+        self.assertEqual(rows["work"]["pending_approvals"], 1)
+        self.assertTrue(rows["research"]["working"])
+        self.assertEqual(rows["research"]["activity_label"], "working")
+        self.assertIsNotNone(rows["research"]["working_since"])
+        self.assertIsNotNone(rows["research"]["last_activity_at"])
+        text = result["content"][0]["text"]
+        self.assertIn("1 working · 1 approval · 1 idle", text)
+        self.assertIn("Personal (personal): online, idle", text)
+        self.assertIn("Work (work): online, waiting approval", text)
+        self.assertIn("Research (research): online, working 2m", text)
+
+        accounts = call(self.server, "muse_accounts")
+        self.assertEqual(accounts["structuredContent"]["totals"]["working"], 1)
+        self.assertIn("working 2m", accounts["content"][0]["text"])
+        self.assertIn("waiting approval", accounts["content"][0]["text"])
+
     def test_unknown_account_is_tool_error(self):
         result = call(self.server, "muse_chats", {"account": "nope"})
         self.assertTrue(result["isError"])
@@ -152,6 +189,62 @@ class DemoMcpTest(unittest.TestCase):
             blob = json.dumps(call(self.server, name, args))
             for secret in ("hatch_sess", "cookies_file", "access_token"):
                 self.assertNotIn(secret, blob)
+
+
+class StatusSummaryTest(unittest.TestCase):
+    def server(self, rows):
+        sup = mock.Mock()
+        sup.dispatch.return_value = {"accounts": rows,
+                                     "active_account_id": rows[0]["id"]}
+        return mcp.McpServer(sup, wall=lambda: 1_800_000_000.0)
+
+    def test_totals_and_activity_lines(self):
+        now_ms = 1_800_000_000_000
+        rows = [
+            {"id": "a", "label": "A", "status": "signed_in",
+             "connection": "online", "working": True, "thinking": True,
+             "working_since": now_ms - 125_000, "activity": "tool",
+             "activity_label": "running tool", "pending_approvals": 0,
+             "approvals": 0, "unread": 1},
+            {"id": "b", "label": "B", "status": "signed_in",
+             "connection": "online", "working": True, "thinking": True,
+             "working_since": now_ms - 65_000, "activity": "approval",
+             "activity_label": "waiting approval", "pending_approvals": 2,
+             "approvals": 2, "unread": 0},
+            {"id": "c", "label": "C", "status": "signed_in",
+             "connection": "online", "working": False, "thinking": False,
+             "working_since": None, "activity": "idle",
+             "activity_label": "idle", "pending_approvals": 0,
+             "approvals": 0, "unread": 0},
+            {"id": "d", "label": "D", "status": "signed_out",
+             "connection": "auth_needed", "working": False,
+             "thinking": False, "working_since": None, "activity": "auth",
+             "activity_label": "sign-in needed", "pending_approvals": 0,
+             "approvals": 0, "unread": 3},
+        ]
+        structured, summary = self.server(rows).call_tool("muse_status", {})
+        self.assertEqual(structured["totals"]["working"], 2)
+        self.assertEqual(structured["totals"]["thinking"], 2)
+        self.assertEqual(structured["totals"]["approval_accounts"], 1)
+        self.assertEqual(structured["totals"]["approvals"], 2)
+        self.assertEqual(structured["totals"]["idle"], 1)
+        self.assertIn("2 working · 1 approval · 1 idle", summary)
+        self.assertIn("A (a): online, running tool 2m, unread 1", summary)
+        self.assertIn("B (b): online, waiting approval 1m", summary)
+        self.assertIn("C (c): online, idle", summary)
+        self.assertIn("D (d): auth_needed, sign-in needed", summary)
+        structured, summary = self.server(rows).call_tool("muse_accounts", {})
+        self.assertEqual(structured["accounts"][0]["activity"], "tool")
+        self.assertIn("A (a, signed_in): online, running tool 2m", summary)
+
+    def test_legacy_rows_still_summarize(self):
+        rows = [{"id": "old", "label": "Old", "status": "signed_in",
+                 "connection": "online", "thinking": True, "approvals": 1,
+                 "unread": 0}]
+        structured, summary = self.server(rows).call_tool("muse_status", {})
+        self.assertEqual(structured["totals"]["working"], 1)
+        self.assertEqual(structured["totals"]["approval_accounts"], 1)
+        self.assertIn("waiting approval", summary)
 
 
 class ProtocolTest(unittest.TestCase):

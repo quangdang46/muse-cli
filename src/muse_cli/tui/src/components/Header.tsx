@@ -1,6 +1,7 @@
 import { TextAttributes } from "@opentui/core"
+import { accountActivity, accountsStatusSummary } from "../account-status"
 import { useApp, useS, useTick } from "../context"
-import { usageBadge, usageLevel } from "../format"
+import { usageBadge, usageLevel, width } from "../format"
 import { VIEWS } from "../store"
 import { theme } from "../theme"
 import { GradientText } from "./common"
@@ -28,6 +29,13 @@ export function Header(props: { width: number; divider: boolean }) {
   const level = usageLevel(account?.usage)
   const usageColor = level === "crit" ? theme.red : level === "warn" ? theme.yellow : theme.textMuted
   const showUsage = !!usage && props.width >= 96
+  // Fleet status in short form ("2 working · 1 approval"); quiet fleets
+  // and narrow headers show nothing. It replaces the other-accounts
+  // badge until there is room for both.
+  const fleet = accounts.length > 1 ? accountsStatusSummary(accounts, { short: true }) : ""
+  const showFleet = !!fleet && props.width >= 96 + width(fleet)
+  const fleetColor = accounts.some((a) => accountActivity(a) === "approval") ? theme.red : theme.yellow
+  const showOtherUnread = otherUnread > 0 && (!showFleet || props.width >= 132 + width(fleet))
 
   return (
     <box height={props.divider ? 2 : 1} width="100%" flexDirection="row" alignItems="center" backgroundColor={theme.surface} paddingX={2} flexShrink={0} border={props.divider ? ["bottom"] : []} borderColor={theme.divider}>
@@ -61,7 +69,12 @@ export function Header(props: { width: number; divider: boolean }) {
       </box>
       <box flexDirection="row" flexShrink={0} gap={1}>
         {demo ? <text fg={theme.yellow}>demo</text> : null}
-        {otherUnread > 0 ? (
+        {showFleet ? (
+          <box onMouseDown={() => ctl.openAccountsOverview()}>
+            <text fg={fleetColor} attributes={TextAttributes.BOLD} selectable={false}>{fleet}</text>
+          </box>
+        ) : null}
+        {showOtherUnread ? (
           <text><span fg={theme.yellow} bg={theme.selection}>{` +${otherUnread > 99 ? "99+" : otherUnread} `}</span></text>
         ) : null}
         {unread > 0 ? (

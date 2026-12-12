@@ -98,6 +98,22 @@ describe("App", () => {
     expect(f).toContain("Plus")
   })
 
+  test("sidebar and header show per-account working status and fleet summary", async () => {
+    const { frame } = await mount(144, 44)
+    // Fake fleet: Personal idle, Work blocked on approval, Research
+    // working for about two minutes.
+    const f = await frame((x) => x.includes("working 2m") && x.includes("⚠ approval"))
+    expect(f).toContain("idle · 2 unread")
+    expect(f).toContain("⚠ approval · 1 unread")
+    expect(f).toContain("1 working · 1 approval · 1 idle")
+    // Header carries the short form; usage/shortcut/rename/remove stay.
+    expect(f.split("\n")[0]).toContain("1 working · 1 approval")
+    expect(f).toContain("^1")
+    expect(f).toContain("✎")
+    expect(f).toContain("✕")
+    expect(f).toContain("28%")
+  })
+
   test("sidebar hints account actions; ↑ selects an account, x removes it", async () => {
     const { setup: s, frame, store } = await mount(144, 44)
     const f = await frame((x) => x.includes("Accounts") && x.includes("Work"))
@@ -179,7 +195,13 @@ describe("App", () => {
     expect(f).toContain("Plus")
     expect(f).toContain("Work")
     expect(f).toContain("unlimited")
-    expect(f).toContain("thinking")
+    // Fleet summary on top; cards carry activity + duration, not the
+    // old thinking…/idle wording.
+    expect(f).toContain("1 working · 1 approval · 1 idle")
+    expect(f).toContain("⚠ approval")
+    expect(f).toContain("working 2m")
+    expect(f).toContain("idle")
+    expect(f).not.toContain("thinking…")
     expect(f).toContain("checked")
     expect(store.get().overlay?.kind).toBe("accounts")
 
