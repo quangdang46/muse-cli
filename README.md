@@ -92,11 +92,11 @@ and `muse-cli goals`, then reports back.
 
 ![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
 
-Or skip the shell entirely: `muse-cli mcp` is an MCP server over stdio, so a
+Or skip the shell entirely: `muse mcp` is an MCP server over stdio, so a
 coding agent (Claude Code, Codex, Cursor, OpenCode) can manage **every**
 account for you — list accounts/chats, send messages as you, wait for
 replies, decide approvals, read usage — instead of you relaying messages
-account by account. `claude mcp add muse -- muse-cli mcp` wires it into
+account by account. `claude mcp add muse -- muse mcp` wires it into
 Claude Code; see [docs/MCP.md](docs/MCP.md) for other clients, the tool
 list, and the safety notes (the connected agent acts as you).
 
@@ -266,7 +266,7 @@ muse-cli accounts check                           # probe every account's sign-i
 muse-cli accounts refresh work                    # re-read work's login from its dedicated browser profile, no window
 muse-cli accounts auto-approve work safe          # opt-in: auto-approve read-only permission cards (off|safe|all; money/delete/send/destructive always ask)
 muse-cli doctor                                   # diagnose accounts/logins/browser/Bun as JSON (--no-probe: offline)
-muse-cli mcp                                      # MCP server over stdio for coding agents (--demo: fake accounts; docs/MCP.md)
+muse mcp                                      # MCP server over stdio for coding agents (--demo: fake accounts; docs/MCP.md)
 muse-cli accounts usage                           # plan usage/quota per account (percent used, reset, extra tokens)
 muse-cli accounts import --label work < cookies.json  # import one account's cookies JSON from stdin
 muse-cli accounts import-connector                # import accounts from muse-ai-connector (~/.muse-bridge)

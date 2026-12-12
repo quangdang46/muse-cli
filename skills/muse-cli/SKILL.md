@@ -246,15 +246,15 @@ approvals and thinking per account.
 
 ## MCP server (manage every account from a coding agent)
 
-`muse-cli mcp` serves the Model Context Protocol over stdio so another
+`muse mcp` serves the Model Context Protocol over stdio so another
 coding agent manages all accounts instead of the user relaying messages:
 `muse_status`, `muse_accounts`, `muse_sync_chrome`, `muse_chats`,
 `muse_history`, `muse_send` (optional `wait_reply_seconds`),
 `muse_wait_reply`, `muse_new_chat`, `muse_approvals`,
 `muse_approval_decide`, `muse_usage`. Account args take id or label;
 chat args take a session_id, title, or "main". Wire it up with
-`claude mcp add muse -- muse-cli mcp` (Claude Code) or the equivalent
-`mcpServers` JSON / Codex `[mcp_servers.muse]` config; `muse-cli mcp
+`claude mcp add muse -- muse mcp` (Claude Code) or the equivalent
+`mcpServers` JSON / Codex `[mcp_servers.muse]` config; `muse mcp
 --demo` serves fake accounts for a smoke test. It acts as the user in
 every account — only connect trusted agents, keep auto-approve at
 `safe`, and never approve money/delete/send/credential cards without

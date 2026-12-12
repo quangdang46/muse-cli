@@ -78,6 +78,7 @@ Changelog = "https://github.com/nikships/muse-cli/releases"
 
 [project.scripts]
 muse-cli = "muse_cli.cli:main"
+muse = "muse_cli.cli:main"
 
 [tool.hatch.version]
 path = "src/muse_cli/__init__.py"

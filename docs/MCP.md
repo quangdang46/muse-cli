@@ -1,6 +1,6 @@
 # MCP server: a coding agent manages your Muse accounts
 
-`muse-cli mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+`muse mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
 server over stdio. Point a coding agent at it — Claude Code, Codex, Cursor,
 OpenCode, or any MCP client — and that agent can manage **every** muse.ai
 account you have registered: see accounts and chats, send messages as you,
@@ -8,8 +8,8 @@ wait for and read replies, decide approvals, and check usage. You stop
 relaying messages account by account; the coding agent does it.
 
 ```bash
-muse-cli mcp          # real accounts (auto-imports Chrome profiles on start)
-muse-cli mcp --demo   # made-up demo accounts, no login, for trying it out
+muse mcp          # real accounts (auto-imports Chrome profiles on start)
+muse mcp --demo   # made-up demo accounts, no login, for trying it out
 ```
 
 Stdout is protocol only (newline-delimited JSON-RPC 2.0); logs go to
@@ -21,14 +21,14 @@ never returns cookie or token values through any tool.
 Claude Code:
 
 ```bash
-claude mcp add muse -- muse-cli mcp
+claude mcp add muse -- muse mcp
 ```
 
 Codex (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.muse]
-command = "muse-cli"
+command = "muse"
 args = ["mcp"]
 ```
 
@@ -37,7 +37,7 @@ Cursor / OpenCode / other JSON-config clients:
 ```json
 {
   "mcpServers": {
-    "muse": { "command": "muse-cli", "args": ["mcp"] }
+    "muse": { "command": "muse", "args": ["mcp"] }
   }
 }
 ```
